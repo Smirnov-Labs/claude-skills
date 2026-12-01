@@ -75,7 +75,8 @@ EOF
 cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env python3
 # Fake gh: logs its arguments to $FAKE/gh.log. `pr list -R o/r --head B` prints $FAKE/prs/<B, / as __>.json or [],
-# at most --limit entries, as gh does. `api repos/o/r/compare/A...B` is answered from the bare origin ($FAKE_ORIGIN).
+# at most --limit entries, as gh does. `api repos/o/r/compare/A...B` is answered from the bare origin ($FAKE_ORIGIN),
+# with HTTP 404 when the origin lacks A or B.
 # `api repos/o/r/commits/SHA/pulls?per_page=N` prints $FAKE/commits/SHA.json, at most N entries, or [] when the origin
 # has SHA, and GitHub's HTTP 422 answer when it does not.
 # FAKE_GH_FAIL=1 plays a 502 and FAKE_GH_GARBAGE=1 an HTML page. Anything else exits 9.
@@ -113,7 +114,7 @@ if args[:2] == ["pr", "list"] and flag("-R") == "o/r" and flag("--head"):
     sys.exit(0)
 if args[:1] == ["api"] and args[1:2] and args[1].startswith("repos/o/r/compare/"):
     base, _, head = args[1][len("repos/o/r/compare/"):].partition("...")
-    if origin_git("cat-file", "-e", base + "^{commit}") != 0:
+    if any(origin_git("cat-file", "-e", c + "^{commit}") != 0 for c in (base, head)):
         print("gh: Not Found (HTTP 404)", file=sys.stderr)
         sys.exit(1)
     if origin_git("merge-base", "--is-ancestor", base, head) == 0:
@@ -487,6 +488,14 @@ setup; mkwt wt-cfail feat/cfail; git -C "$W" checkout -q --detach; age "$W"; FAK
 check "a failed commit lookup keeps it with a reason, not an error" '[ $rc -eq 0 ] && [[ $out == *"wt-cfail  (detached): GitHub lookup of commit ${H:0:7} failed: "*"HTTP 502"* ]] && [[ "$(last)" == *", 0 errors" ]]'
 FAKE_GH_GARBAGE=1 run
 check "a commit lookup that is not JSON keeps it too" '[ $rc -eq 0 ] && [[ $out == *"wt-cfail  (detached): GitHub lookup of commit ${H:0:7} failed: "* ]] && [[ $out != *"Traceback"* ]]'
+GONE=0123456789abcdef0123456789abcdef01234567    # a PR head that neither this clone nor the fake GitHub has
+setup; mkwt wt-c404 feat/c404; cpr "$H" 5 merged "$GONE"; git -C "$W" checkout -q --detach; age "$W"; run
+check "a compare API 404 on the commit path keeps it as a failed lookup" '[ $rc -eq 0 ] && [[ $out == *"wt-c404  (detached): GitHub lookup of commit ${H:0:7} failed: gh api compare"*"HTTP 404"* ]]'
+setup; mkwt wt-c404b feat/c404b; cpr "$H" 1 merged; cpr "$H" 5 merged "$GONE"; git -C "$W" checkout -q --detach; age "$W"; run
+check "a compare API 404 keeps it even when an older merged PR holds HEAD" '[[ $out == *"wt-c404b  (detached): GitHub lookup of commit ${H:0:7} failed: "* ]] && [[ $out != *"would remove"* ]]'
+setup; mkwt wt-cbad feat/cbad; mkdir -p "$FAKE/commits"; printf '[{"number":1,"state":"closed","merged_at":"2026-11-02T00:00:00Z","head":"x","base":{}}]' > "$FAKE/commits/$H.json"
+git -C "$W" checkout -q --detach; age "$W"; mkwt wt-cnext feat/cnext; pr feat/cnext MERGED; run
+check "a malformed PR record keeps it with a reason, and the scan goes on" '[ $rc -eq 0 ] && [[ $out == *"wt-cbad  (detached): GitHub lookup of commit "*"failed: a pull request record has a head that is not an object"* ]] && [[ $out == *"would remove  $W  feat/cnext  #1"* ]] && [[ "$(last)" == *", 0 errors" ]]'
 setup; mkwt wt-c1 feat/c1; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; git -C "$M" worktree add -q --detach "$T/r/wt-c2" "$H"; age "$T/r/wt-c2"; run
 check "two worktrees at one commit cost one lookup" '[[ $out == *"would remove  $T/r/wt-c1  (detached)  #1"* ]] && [[ $out == *"would remove  $T/r/wt-c2  (detached)  #1"* ]] && [ "$(grep -c "commits/$H/pulls" "$FAKE/gh.log")" -eq 1 ]'
 setup; mkwt wt-sq feat/sq; git -C "$M" worktree remove "$W"; echo s > "$M/s.txt"; git -C "$M" add s.txt; git -C "$M" commit -qm squash; git -C "$M" push -q

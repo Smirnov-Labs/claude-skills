@@ -275,24 +275,25 @@ def gh_answer(r, what):
     raise ToolError("%s gave an unexpected answer (exit %d)%s" % (what, r.returncode, ": " + detail if detail else ""))
 
 
-def contains(main, repo_slug, head, pr_head):
+def contains(main, repo_slug, head, pr_head, head_known=False):
     """True when head is a pull request's head commit pr_head, or an ancestor of it. Git answers when it has
-    pr_head. If not, GitHub's compare API does: HTTP 404 means GitHub has never seen head, so it is not in the PR."""
+    pr_head. If not, GitHub's compare API does: HTTP 404 means GitHub has never seen head, so it is not in the PR.
+    When the caller knows that GitHub has head (head_known), a 404 cannot mean that, so it is a ToolError."""
     if head == pr_head:
         return True
     if git(main, "cat-file", "-e", pr_head + "^{commit}").returncode == 0:
         return git(main, "merge-base", "--is-ancestor", head, pr_head).returncode == 0
     r = run(["gh", "api", "repos/%s/compare/%s...%s" % (repo_slug, head, pr_head)], cwd="/")
-    if r.returncode != 0 and "HTTP 404" in r.stderr:
+    if r.returncode != 0 and "HTTP 404" in r.stderr and not head_known:
         return False
     answer = gh_answer(r, "gh api compare %s...%s" % (head[:10], pr_head[:10]))
     return isinstance(answer, dict) and answer.get("behind_by") == 0     # no commit of head is missing from pr_head
 
 
-def held_by(main, repo_slug, head, prs):
+def held_by(main, repo_slug, head, prs, head_known=False):
     """Decide conditions 2 and 3 from pull requests in the shape that gh pr list gives. Any open one keeps the
     worktree. Returns (None, pr) when a merged one, not from a fork, holds head. Otherwise (reason, pr): pr is the
-    newest merged one if head is in none of them, else None."""
+    newest merged one if head is in none of them, else None. head_known goes to contains()."""
     for p in prs:
         if p.get("state") == "OPEN":
             return "open pull request #%s" % p["number"], None
@@ -301,7 +302,7 @@ def held_by(main, repo_slug, head, prs):
     if not merged:
         return "no merged pull request", None
     for p in merged:
-        if contains(main, repo_slug, head, p["headRefOid"]):
+        if contains(main, repo_slug, head, p["headRefOid"], head_known):
             return None, p
     return "commits not in the pull request", merged[0]
 
@@ -319,14 +320,26 @@ def branch_prs(repo_slug, branch):
     return [p for p in prs if not p.get("isCrossRepository")]
 
 
+def part(record, name):
+    """The object record[name] of a pull request record, or {} when it is missing or null, as head.repo is for a
+    deleted fork. Any other value is a ToolError."""
+    value = record.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ToolError("a pull request record has a %s that is not an object" % name)
+    return value
+
+
 def rest_pr(p, repo_slug):
     """A pull request from GitHub's REST API in the shape that gh pr list gives. It counts as a fork one unless both
-    its head and its base are this repository. A state that is not "closed" counts as open."""
-    head, base = p.get("head") or {}, p.get("base") or {}
+    its head and its base are this repository. A state that is not "closed" counts as open. A record that lacks a
+    usable number or head commit, or holds a field of the wrong type, is a ToolError."""
+    head, base = part(p, "head"), part(p, "base")
     if type(p.get("number")) is not int or not isinstance(head.get("sha"), str):
         raise ToolError("a pull request record has no number or head commit")
-    head_repo = str((head.get("repo") or {}).get("full_name") or "").lower()
-    base_repo = str((base.get("repo") or {}).get("full_name") or "").lower()
+    head_repo = str(part(head, "repo").get("full_name") or "").lower()
+    base_repo = str(part(base, "repo").get("full_name") or "").lower()
     closed = p.get("state") == "closed"
     return {"number": p["number"], "headRefOid": head["sha"], "mergedAt": p.get("merged_at"),
             "state": ("MERGED" if p.get("merged_at") else "CLOSED") if closed else "OPEN",
@@ -346,7 +359,8 @@ def commit_pr(main, repo_slug, head):
             raise ToolError("it did not give a list of pull requests")
         if len(prs) >= PR_LIMIT:
             return "too many pull requests hold this commit to check them all", None
-        return held_by(main, repo_slug, head, [rest_pr(p, repo_slug) for p in prs])
+        # GitHub has head: it just listed head's pull requests. So a 404 from the compare API is a failure here.
+        return held_by(main, repo_slug, head, [rest_pr(p, repo_slug) for p in prs], head_known=True)
     except ToolError as e:
         return "GitHub lookup of commit %s failed: %s" % (head[:7], " ".join(str(e).split())), None
 
