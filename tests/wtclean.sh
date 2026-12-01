@@ -76,9 +76,12 @@ cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env python3
 # Fake gh: logs its arguments to $FAKE/gh.log. `pr list -R o/r --head B` prints $FAKE/prs/<B, / as __>.json or [],
 # at most --limit entries, as gh does. `api repos/o/r/compare/A...B` is answered from the bare origin ($FAKE_ORIGIN).
+# `api repos/o/r/commits/SHA/pulls?per_page=N` prints $FAKE/commits/SHA.json, at most N entries, or [] when the origin
+# has SHA, and GitHub's HTTP 422 answer when it does not.
 # FAKE_GH_FAIL=1 plays a 502 and FAKE_GH_GARBAGE=1 an HTML page. Anything else exits 9.
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -118,6 +121,18 @@ if args[:1] == ["api"] and args[1:2] and args[1].startswith("repos/o/r/compare/"
     else:
         print('{"status":"diverged","behind_by":1}')
     sys.exit(0)
+commit = re.fullmatch(r"repos/o/r/commits/([0-9a-f]{40})/pulls\?per_page=(\d+)", args[1]) if len(args) == 2 else None
+if args[:1] == ["api"] and commit:
+    listed = os.path.join(fake, "commits", commit.group(1) + ".json")
+    if os.path.exists(listed):
+        print(json.dumps(json.load(open(listed))[:int(commit.group(2))]))
+        sys.exit(0)
+    if origin_git("cat-file", "-e", commit.group(1) + "^{commit}") == 0:
+        print("[]")
+        sys.exit(0)
+    print('{"message":"No commit found for SHA: %s","status":"422"}' % commit.group(1))
+    print("gh: No commit found for SHA: %s (HTTP 422)" % commit.group(1), file=sys.stderr)
+    sys.exit(1)
 print("fake gh: unexpected: " + " ".join(args), file=sys.stderr)
 sys.exit(9)
 EOF
@@ -274,6 +289,27 @@ with open(f, "w") as out:
     json.dump(prs, out)
 PY
 }
+# cpr SHA NUMBER STATE [HEAD] [FROM] [COUNT]: add COUNT (default 1) pull requests, in the REST API's shape, to what the
+# fake gh lists for commit SHA. STATE is open, closed or merged. HEAD defaults to SHA. FROM is o/r (the default), fork
+# (head in another repository) or elsewhere (head and base in another repository).
+cpr() {
+  mkdir -p "$FAKE/commits"
+  python3 - "$FAKE/commits/$1.json" "$1" "$2" "$3" "${4:-}" "${5:-o/r}" "${6:-1}" <<'PY'
+import json
+import os
+import sys
+
+f, sha, number, state, head, where, count = sys.argv[1:8]
+repos = {"o/r": ("o/r", "o/r"), "fork": ("x/r", "o/r"), "elsewhere": ("x/r", "x/r")}[where]
+prs = json.load(open(f)) if os.path.exists(f) else []
+for i in range(int(count)):
+    prs.append({"number": int(number) + i, "state": "open" if state == "open" else "closed",
+                "merged_at": "2026-11-%02dT00:00:00Z" % (int(number) % 28 + 1) if state == "merged" else None,
+                "head": {"sha": head or sha, "repo": {"full_name": repos[0]}}, "base": {"repo": {"full_name": repos[1]}}})
+with open(f, "w") as out:
+    json.dump(prs, out)
+PY
+}
 # orca_repo PATH KIND: add a repository to the fake `repo list` answer
 orca_repo() {
   python3 - "$FAKE/repos.json" "$1" "$2" <<'PY'
@@ -347,9 +383,11 @@ check "a clean, quiet worktree would go" '[ $rc -eq 0 ] && [[ $out == *"would re
 check "the dry run changes nothing" '[ -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/feat/a >/dev/null'
 check "the last line counts the run" '[ "$(last)" = "wtclean: 1 to remove, 0 kept (0 merged), 0 errors" ]'
 setup; mkwt wt-det feat/det; pr feat/det MERGED; git -C "$W" checkout -q --detach; age "$W"; run
-check "a detached worktree is kept" '[[ $out == *"kept"*"wt-det  (detached): detached or locked"* ]]'
+check "a detached worktree with no merged PR on its commit is kept" '[[ $out == *"kept"*"wt-det  (detached): no merged pull request"* ]]'
 setup; mkwt wt-lock feat/lock; pr feat/lock MERGED; git -C "$M" worktree lock "$W"; run
-check "a locked worktree is kept" '[[ $out == *"wt-lock  feat/lock: detached or locked"* ]]'
+check "a locked worktree is kept" '[[ $out == *"wt-lock  feat/lock: locked"* ]]'
+setup; mkwt wt-dlock feat/dlock; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; git -C "$M" worktree lock "$W"; age "$W"; run
+check "a locked detached worktree is kept" '[[ $out == *"wt-dlock  (detached): locked"* ]] && [ ! -e "$FAKE/gh.log" ]'
 setup; mkwt agent-a1b2 feat/agent; pr feat/agent MERGED; run
 check "an agent-* directory is kept" '[[ $out == *"agent-a1b2  feat/agent: agent worktree (agent-* or worktree-agent-*)"* ]]'
 setup; mkwt wt-ag worktree-agent-a1b2; pr worktree-agent-a1b2 MERGED; run
@@ -390,8 +428,8 @@ setup; mkwt wt-m feat/m; pr feat/m MERGED; run
 check "a merged PR at HEAD: would remove, with its number" '[[ $out == *"would remove  $T/r/wt-m  feat/m  #1"* ]]'
 setup; mkwt wt-none feat/none; run
 check "no PR keeps it" '[[ $out == *"wt-none  feat/none: no merged pull request"* ]]'
-setup; mkwt wt-closed feat/closed; pr feat/closed CLOSED; run
-check "a PR closed without merging keeps it" '[[ $out == *"wt-closed  feat/closed: no merged pull request"* ]]'
+setup; mkwt wt-closed feat/closed; pr feat/closed CLOSED; cpr "$H" 9 merged; run
+check "a PR closed without merging keeps it, and its commit is not looked up" '[[ $out == *"wt-closed  feat/closed: no merged pull request"* ]] && ! grep -q "commits/" "$FAKE/gh.log"'
 setup; mkwt wt-open feat/open; pr feat/open MERGED; pr feat/open OPEN; run
 check "an open PR keeps it even after an earlier merge" '[[ $out == *"wt-open  feat/open: open pull request #2"* ]]'
 setup; mkwt wt-many feat/many; pr feat/many MERGED "" false 100; pr feat/many OPEN; run --apply
@@ -419,6 +457,43 @@ setup; mkwt wt-gd feat/gd; pr feat/gd MERGED; echo l > "$W/b.txt"; git -C "$W" a
 check "an exported GIT_DIR does not hide a worktree's own commits" '[[ $out == *"wt-gd  feat/gd: commits not in the pull request (merged #1)"* ]]'
 setup; mkwt wt-reuse feat/reuse; pr feat/reuse MERGED; pr feat/reuse CLOSED "$(git -C "$M" rev-parse origin/main)"; run
 check "a branch reused by a later closed PR still matches its merged PR" '[[ $out == *"would remove  $T/r/wt-reuse  feat/reuse  #1"* ]]'
+# A detached worktree, or a branch with no pull request of its own, is matched through the pull requests on its HEAD
+# commit. cpr sets what GitHub answers for a commit.
+setup; mkwt wt-cd feat/cd; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; run
+check "a detached worktree at a merged PR's head would go" '[[ $out == *"would remove  $W  (detached)  #1"* ]] && grep -qxF "api repos/o/r/commits/$H/pulls?per_page=100" "$FAKE/gh.log"'
+run --apply
+check "apply removes a detached worktree and deletes no branch" '[ $rc -eq 0 ] && [ ! -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/feat/cd >/dev/null && [[ $out == *"removed       $W  (detached)  #1; no branch: HEAD was detached"* ]] && ! grep -q "update-ref" "$FAKE/git.log"'
+setup; mkwt wt-src feat/src; git -C "$M" worktree remove "$W"; W=$T/r/wt-ready; git -C "$M" worktree add -q -b ready-1 "$W" "$H"; age "$W"
+cpr "$H" 7 merged; run
+check "a branch with no PR of its own, at a merged PR's head, would go" '[[ $out == *"would remove  $W  ready-1  #7"* ]] && grep -q "pr list -R o/r --head ready-1" "$FAKE/gh.log" && grep -q "api repos/o/r/commits/$H/pulls" "$FAKE/gh.log"'
+run --apply
+check "apply deletes a branch with no PR of its own when it is at the PR head" '[ ! -d "$W" ] && ! git -C "$M" rev-parse -q --verify refs/heads/ready-1 >/dev/null && [[ $out == *"removed       $W  ready-1  #7; deleted branch ready-1 (was ${H:0:10})"* ]]'
+setup; mkwt wt-src feat/src; OLD=$H; echo y >> "$W/a.txt"; git -C "$W" commit -qam more; git -C "$W" push -q; NEW=$(git -C "$W" rev-parse HEAD)
+git -C "$M" worktree remove "$W"; W=$T/r/wt-ready; git -C "$M" worktree add -q -b ready-2 "$W" "$OLD"; age "$W"; cpr "$OLD" 7 merged "$NEW"; run --apply
+check "a branch with no PR of its own, behind a merged PR's head, goes and keeps its branch" '[ ! -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/ready-2 >/dev/null && [[ $out == *"removed       $W  ready-2  #7; kept branch ready-2: it is at ${OLD:0:7}, not the PR head ${NEW:0:7}"* ]]'
+setup; mkwt wt-cfb feat/cfb; pr feat/cfb MERGED "" true; cpr "$H" 4 merged; run
+check "a branch whose only PR is from a fork is matched through its commit" '[[ $out == *"would remove  $W  feat/cfb  #4"* ]]'
+setup; mkwt wt-unk feat/unk; echo l >> "$W/a.txt"; git -C "$W" commit -qam local; U=$(git -C "$W" rev-parse HEAD); git -C "$W" checkout -q --detach; age "$W"; run
+check "a commit GitHub does not know keeps it, with a reason and no error" '[ $rc -eq 0 ] && [[ $out == *"wt-unk  (detached): GitHub does not know commit ${U:0:7}"* ]] && [ "$(last)" = "wtclean: 0 to remove, 1 kept (0 merged), 0 errors" ]'
+setup; mkwt wt-cop feat/cop; cpr "$H" 1 merged; cpr "$H" 2 open; git -C "$W" checkout -q --detach; age "$W"; run
+check "an open PR on the commit keeps it" '[[ $out == *"wt-cop  (detached): open pull request #2"* ]]'
+setup; mkwt wt-cof feat/cof; cpr "$H" 1 merged; cpr "$H" 2 open "" fork; git -C "$W" checkout -q --detach; age "$W"; run
+check "an open fork PR on the commit keeps it too" '[[ $out == *"wt-cof  (detached): open pull request #2"* ]]'
+setup; mkwt wt-cfk feat/cfk; cpr "$H" 1 merged "" fork; cpr "$H" 2 merged "" elsewhere; git -C "$W" checkout -q --detach; age "$W"; run
+check "a merged PR on the commit from a fork, or into another repository, does not count" '[[ $out == *"wt-cfk  (detached): no merged pull request"* ]]'
+setup; mkwt wt-cmany feat/cmany; cpr "$H" 1 merged "" o/r 100; git -C "$W" checkout -q --detach; age "$W"; run
+check "as many PRs on a commit as one lookup lists keep it" '[[ $out == *"wt-cmany  (detached): too many pull requests hold this commit to check them all"* ]]'
+setup; mkwt wt-cfail feat/cfail; git -C "$W" checkout -q --detach; age "$W"; FAKE_GH_FAIL=1 run
+check "a failed commit lookup keeps it with a reason, not an error" '[ $rc -eq 0 ] && [[ $out == *"wt-cfail  (detached): GitHub lookup of commit ${H:0:7} failed: "*"HTTP 502"* ]] && [[ "$(last)" == *", 0 errors" ]]'
+FAKE_GH_GARBAGE=1 run
+check "a commit lookup that is not JSON keeps it too" '[ $rc -eq 0 ] && [[ $out == *"wt-cfail  (detached): GitHub lookup of commit ${H:0:7} failed: "* ]] && [[ $out != *"Traceback"* ]]'
+setup; mkwt wt-c1 feat/c1; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; git -C "$M" worktree add -q --detach "$T/r/wt-c2" "$H"; age "$T/r/wt-c2"; run
+check "two worktrees at one commit cost one lookup" '[[ $out == *"would remove  $T/r/wt-c1  (detached)  #1"* ]] && [[ $out == *"would remove  $T/r/wt-c2  (detached)  #1"* ]] && [ "$(grep -c "commits/$H/pulls" "$FAKE/gh.log")" -eq 1 ]'
+setup; mkwt wt-sq feat/sq; git -C "$M" worktree remove "$W"; echo s > "$M/s.txt"; git -C "$M" add s.txt; git -C "$M" commit -qm squash; git -C "$M" push -q
+S=$(git -C "$M" rev-parse HEAD); W=$T/r/wt-main; git -C "$M" worktree add -q --detach "$W" "$S"; age "$W"; cpr "$S" 1 merged "$H"; run
+check "a detached worktree at a squash commit, which is not in the PR's commits, is kept" '[[ $out == *"wt-main  (detached): commits not in the pull request (merged #1)"* ]]'
+setup; mkwt agent-c3d4 feat/agc; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; run
+check "a detached agent-* worktree is kept" '[[ $out == *"agent-c3d4  (detached): agent worktree"* ]]'
 setup; mkwt wt-m feat/m; pr feat/m MERGED; FAKE_GH_FAIL=1 run
 check "a gh failure is an error: exit 2" '[ $rc -eq 2 ] && [[ $out == *"error"* ]] && [[ "$(last)" == *", 1 errors" ]]'
 setup; mkwt wt-m feat/m; pr feat/m MERGED; FAKE_GH_GARBAGE=1 run
@@ -454,6 +529,29 @@ setup; mkwt wt-flj feat/flj; pr feat/flj MERGED; flutter_files "$W"; echo keep >
 check "a folder off the list keeps it when it holds a file that is not build output, and the report names the file" '[[ $out == *"wt-flj  feat/flj: local files: ignored files that are not build output: app/android/app/src/main/java/notes.secret (merged #1)"* ]]'
 setup; mkwt wt-fold feat/fold; pr feat/fold MERGED; printf 'private/\n' >> "$M/.git/info/exclude"; mkdir -p "$W/private/keys"; echo k > "$W/private/keys/api.txt"; age "$W"; run
 check "an ignored folder that git names alone keeps it, and the report names the file in it" '[[ $out == *"wt-fold  feat/fold: local files: ignored files that are not build output: private/keys/api.txt (merged #1)"* ]]'
+# wtclean.disposable: more build output, from the repository's local git config
+setup; mkwt wt-dp feat/dp; pr feat/dp MERGED; printf '%s\n' .reports/ schema.json >> "$M/.git/info/exclude"; mkdir "$W/.reports"; echo r > "$W/.reports/r.md"; echo s > "$W/schema.json"; age "$W"; run
+check "without wtclean.disposable, ignored files off the list keep it, and no new line prints" '[[ $out == *"wt-dp  feat/dp: local files: ignored files that are not build output: .reports/r.md, schema.json (merged #1)"* ]] && [[ $out != *"build output  "* ]]'
+git -C "$M" config --local --add wtclean.disposable .reports/; git -C "$M" config --local --add wtclean.disposable schema.json; run
+check "wtclean.disposable paths count as build output, and the report names them under the repo line" '[[ $out == *"repo $M (o/r)${NL}  build output  .reports/, schema.json (wtclean.disposable)${NL}"* ]] && [[ $out == *"would remove  $W  feat/dp  #1"* ]]'
+run --check
+check "--check still prints only its one line" '[ $rc -eq 0 ] && [ "$out" = "wtclean: 1 can go, 0 errors" ]'
+run --apply
+check "apply removes it, its disposable files too" '[ ! -d "$W" ] && [[ $out == *"removed       $W  feat/dp  #1"* ]]'
+setup; mkwt wt-dr feat/dr; pr feat/dr MERGED; printf '%s\n' gen/ 'schema.json*' >> "$M/.git/info/exclude"; mkdir -p "$W/gen" "$W/pkg/gen"
+echo x > "$W/gen/a.go"; echo x > "$W/pkg/gen/b.go"; echo x > "$W/schema.json.bak"; git -C "$M" config --local --add wtclean.disposable gen/
+git -C "$M" config --local --add wtclean.disposable schema.json; age "$W"; run
+check "a disposable path counts from the worktree root only, and one without / names one file" '[[ $out == *"wt-dr  feat/dr: local files: ignored files that are not build output: "*"schema.json.bak"* ]] && [[ $out == *"wt-dr"*"pkg/gen/b.go"* ]] && [[ $out != *"gen/a.go"* ]]'
+setup; mkwt wt-dn feat/dn; pr feat/dn MERGED; printf '/libs/\n' >> "$M/.git/info/exclude"; mkdir -p "$W/libs/gen" "$W/libs/web"; echo x > "$W/libs/gen/a.go"
+git -C "$M" config --local --add wtclean.disposable libs/gen/; age "$W"; run
+check "a disposable folder inside an ignored folder counts" '[[ $out == *"would remove  $W  feat/dn  #1"* ]]'
+echo n > "$W/libs/web/notes.md"; run
+check "and another file in that ignored folder still keeps it" '[[ $out == *"wt-dn  feat/dn: local files: ignored files that are not build output: libs/web/notes.md (merged #1)"* ]]'
+setup; mkwt wt-dg feat/dg; pr feat/dg MERGED; printf '.reports/\n' >> "$M/.git/info/exclude"; mkdir "$W/.reports"; echo r > "$W/.reports/r.md"; age "$W"
+git config --global wtclean.disposable .reports/; run; git config --global --unset-all wtclean.disposable
+check "wtclean.disposable in the global config does not count" '[[ $out == *"wt-dg  feat/dg: local files: ignored files that are not build output: .reports/r.md (merged #1)"* ]] && [[ $out != *"(wtclean.disposable)"* ]]'
+setup; for v in /abs/ ../up/ a/../b ./ a//b "" .reports/; do git -C "$M" config --local --add wtclean.disposable "$v"; done; run
+check "an empty, absolute or .. value is skipped" '[[ $out == *"repo $M (o/r)${NL}  build output  .reports/ (wtclean.disposable)${NL}"* ]]'
 setup; git init -q -b main "$T/r/subsrc"; echo s > "$T/r/subsrc/s.txt"; git -C "$T/r/subsrc" add -A; git -C "$T/r/subsrc" commit -qm s
 mkwt wt-sub feat/sub; git -C "$W" -c protocol.file.allow=always submodule add -q "$T/r/subsrc" sub; git -C "$W" commit -qm sub; git -C "$W" push -q
 pr feat/sub MERGED; age "$W"; run
