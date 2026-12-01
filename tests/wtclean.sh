@@ -547,6 +547,13 @@ check "a commit that only ORIG_HEAD holds keeps it" '[[ $out == *"wt-orig  (deta
 setup; mkwt wt-pref feat/pref; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; orca_row "$W"; D=$(git -C "$M" commit-tree -p "$H" -m saved "$H^{tree}")
 FAKE_PS2_PY="subprocess.run([os.environ['REAL_GIT'], '-C', '$W', 'update-ref', 'refs/worktree/saved', '$D'])" run --apply
 check "a refs/worktree ref made after the scan keeps it" '[ -d "$W" ] && [[ $out == *"wt-pref  (detached): its own logs and refs hold 1 commits that no branch, tag or remote branch holds (merged #1)"* ]] && ! grep -q "worktree rm" "$FAKE/orca.log"'
+if "$REAL_GIT" init -q --ref-format=reftable "$T/reftable-probe" 2>/dev/null; then    # git 2.45 or newer
+  setup; mkwt wt-src feat/src; R=$T/r/rt; git init -q --ref-format=reftable -b main "$R"; git -C "$R" remote add origin https://github.com/o/r.git
+  git -C "$R" fetch -q origin; W=$T/r/wt-rt; git -C "$R" worktree add -q --detach "$W" "$H"; echo t >> "$W/a.txt"; git -C "$W" commit -qam detached
+  git -C "$W" checkout -q --detach "$H"; age "$W"; cpr "$H" 1 merged; orca_repo "$R" git; run --apply
+  check "a reftable repository keeps a worktree matched through its commit, as its logs cannot be read" '[ -d "$W" ] && [[ $out == *"wt-rt  (detached): its refs are not stored as files, so wtclean cannot read its logs (merged #1)"* ]]'
+  command rm -rf -- "$T/reftable-probe"
+fi
 setup; mkwt wt-c1 feat/c1; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; git -C "$M" worktree add -q --detach "$T/r/wt-c2" "$H"; age "$T/r/wt-c2"; run
 check "two worktrees at one commit cost one lookup" '[[ $out == *"would remove  $T/r/wt-c1  (detached)  #1"* ]] && [[ $out == *"would remove  $T/r/wt-c2  (detached)  #1"* ]] && [ "$(grep -c "commits/$H/pulls" "$FAKE/gh.log")" -eq 1 ]'
 setup; mkwt wt-sq feat/sq; git -C "$M" worktree remove "$W"; echo s > "$M/s.txt"; git -C "$M" add s.txt; git -C "$M" commit -qm squash; git -C "$M" push -q

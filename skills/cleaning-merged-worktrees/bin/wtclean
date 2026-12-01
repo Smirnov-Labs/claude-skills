@@ -546,7 +546,11 @@ def own_commits(path, pr_head):
     directory: its HEAD log, its refs/worktree, refs/bisect and refs/rewritten refs and their logs, and ORIG_HEAD. A
     commit made on a detached HEAD, which then moved on, lives only there. Each log entry holds a commit as its new ID,
     and the oldest entry left after expiry can hold one only as its old ID, so both count. A commit that a branch, a
-    tag, a remote branch, HEAD or pr_head holds does not count, nor does one that is already gone. Fails closed."""
+    tag, a remote branch, HEAD or pr_head holds does not count, nor does one that is already gone. Fails closed. It
+    reads the log files that git's files backend writes, so a repository whose refs use another format keeps it."""
+    storage = git(path, "config", "--get", "extensions.refStorage")     # unset (exit 1) means the files backend
+    if storage.returncode not in (0, 1) or storage.stdout.strip().lower() not in ("", "files"):
+        return "its refs are not stored as files, so wtclean cannot read its logs"
     gitdir = git(path, "rev-parse", "--absolute-git-dir")
     refs = git(path, "for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
     if gitdir.returncode or refs.returncode or not gitdir.stdout.strip():
