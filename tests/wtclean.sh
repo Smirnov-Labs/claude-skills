@@ -36,6 +36,7 @@ cat > "$T/bin/git" <<'EOF'
 # FAKE_GIT_VERSION=V: `git --version` prints "git version V".
 # FAKE_GIT_LIST_FAIL=TEXT: after a call whose arguments end with TEXT, every `worktree list` prints only its first
 # record (the main checkout) and exits 128, as git does when it stops at a worktree entry that it cannot read.
+# FAKE_GIT_MB_FAIL=1 makes `merge-base --is-ancestor` print "fatal: broken" and exit 128.
 import os
 import signal
 import subprocess
@@ -63,6 +64,9 @@ if listing and os.environ.get("FAKE_GIT_LIST_FAIL") and os.path.exists(broken):
     sys.exit(128)
 if os.environ.get("FAKE_GIT_LIST_FAIL") and " ".join(args).endswith(os.environ["FAKE_GIT_LIST_FAIL"]):
     open(broken, "w").close()
+if os.environ.get("FAKE_GIT_MB_FAIL") and any(a == "merge-base" and b == "--is-ancestor" for a, b in zip(args, args[1:])):
+    print("fatal: broken", file=sys.stderr)
+    sys.exit(128)
 removing = any(a == "worktree" and b == "remove" for a, b in zip(args, args[1:]))
 if removing and os.environ.get("FAKE_GIT_REMOVE_FAIL"):
     print("fatal: refused", file=sys.stderr)
@@ -76,7 +80,7 @@ cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env python3
 # Fake gh: logs its arguments to $FAKE/gh.log. `pr list -R o/r --head B` prints $FAKE/prs/<B, / as __>.json or [],
 # at most --limit entries, as gh does. `api repos/o/r/compare/A...B` is answered from the bare origin ($FAKE_ORIGIN),
-# with HTTP 404 when the origin lacks A or B.
+# with HTTP 404 when the origin lacks A or B. FAKE_GH_COMPARE=JSON makes compare print JSON instead.
 # `api repos/o/r/commits/SHA/pulls?per_page=N` prints $FAKE/commits/SHA.json, at most N entries, or [] when the origin
 # has SHA, and GitHub's HTTP 422 answer when it does not.
 # FAKE_GH_FAIL=1 plays a 502 and FAKE_GH_GARBAGE=1 an HTML page. Anything else exits 9.
@@ -114,6 +118,9 @@ if args[:2] == ["pr", "list"] and flag("-R") == "o/r" and flag("--head"):
     sys.exit(0)
 if args[:1] == ["api"] and args[1:2] and args[1].startswith("repos/o/r/compare/"):
     base, _, head = args[1][len("repos/o/r/compare/"):].partition("...")
+    if os.environ.get("FAKE_GH_COMPARE"):
+        print(os.environ["FAKE_GH_COMPARE"])
+        sys.exit(0)
     if any(origin_git("cat-file", "-e", c + "^{commit}") != 0 for c in (base, head)):
         print("gh: Not Found (HTTP 404)", file=sys.stderr)
         sys.exit(1)
@@ -496,6 +503,40 @@ check "a compare API 404 keeps it even when an older merged PR holds HEAD" '[[ $
 setup; mkwt wt-cbad feat/cbad; mkdir -p "$FAKE/commits"; printf '[{"number":1,"state":"closed","merged_at":"2026-11-02T00:00:00Z","head":"x","base":{}}]' > "$FAKE/commits/$H.json"
 git -C "$W" checkout -q --detach; age "$W"; mkwt wt-cnext feat/cnext; pr feat/cnext MERGED; run
 check "a malformed PR record keeps it with a reason, and the scan goes on" '[ $rc -eq 0 ] && [[ $out == *"wt-cbad  (detached): GitHub lookup of commit "*"failed: a pull request record has a head that is not an object"* ]] && [[ $out == *"would remove  $W  feat/cnext  #1"* ]] && [[ "$(last)" == *", 0 errors" ]]'
+setup; mkwt wt-cts feat/cts; mkdir -p "$FAKE/commits"
+printf '[{"number":2,"state":"closed","merged_at":{},"head":{"sha":"%s"},"base":{}},{"number":1,"state":"closed","merged_at":"2026-11-02T00:00:00Z","head":{"sha":"%s"},"base":{}}]' "$H" "$H" > "$FAKE/commits/$H.json"
+git -C "$W" checkout -q --detach; age "$W"; run
+check "a PR record whose merged_at is not a time keeps it, with no error" '[ $rc -eq 0 ] && [[ $out == *"wt-cts  (detached): GitHub lookup of commit ${H:0:7} failed: a pull request record has a merged_at that is not a time"* ]] && [[ "$(last)" == *", 0 errors" ]]'
+# A PR head that GitHub has and this clone does not: the compare API answers for it.
+setup; mkwt wt-cmp feat/cmp; git clone -q https://github.com/o/r.git "$T/r/helper"; git -C "$T/r/helper" checkout -q feat/cmp
+echo z >> "$T/r/helper/a.txt"; git -C "$T/r/helper" commit -qam remote; git -C "$T/r/helper" push -q origin feat/cmp; NEW=$(git -C "$T/r/helper" rev-parse HEAD)
+cpr "$H" 1 merged; cpr "$H" 5 merged "$NEW"; git -C "$W" checkout -q --detach; age "$W"; FAKE_GH_COMPARE='{"behind_by":false}' run
+check "a compare answer whose behind_by is false is not a 0, and keeps it" '[[ $out == *"wt-cmp  (detached): GitHub lookup of commit ${H:0:7} failed: gh api compare "*"gave no behind_by count"* ]] && [[ $out != *"would remove"* ]]'
+FAKE_GH_COMPARE='{}' run
+check "a compare answer without behind_by keeps it, even when an older merged PR holds HEAD" '[[ $out == *"wt-cmp  (detached): GitHub lookup of commit ${H:0:7} failed: "*"gave no behind_by count"* ]] && [[ $out != *"would remove"* ]]'
+setup; mkwt wt-cmq feat/cmq; git clone -q https://github.com/o/r.git "$T/r/helper"; git -C "$T/r/helper" checkout -q feat/cmq
+echo z >> "$T/r/helper/a.txt"; git -C "$T/r/helper" commit -qam remote; git -C "$T/r/helper" push -q origin feat/cmq
+pr feat/cmq MERGED "$(git -C "$T/r/helper" rev-parse HEAD)"; FAKE_GH_COMPARE='{}' run
+check "on the branch path, a compare answer without behind_by is an error" '[ $rc -eq 2 ] && [[ $out == *"gave no behind_by count"* ]]'
+setup; mkwt wt-cmb feat/cmb; OLD=$H; echo y >> "$W/a.txt"; git -C "$W" commit -qam more; git -C "$W" push -q; NEW=$(git -C "$W" rev-parse HEAD)
+git -C "$W" checkout -q --detach "$OLD"; age "$W"; cpr "$OLD" 1 merged; cpr "$OLD" 5 merged "$NEW"; FAKE_GIT_MB_FAIL=1 run
+check "a git merge-base failure keeps it, even when an older merged PR holds HEAD" '[[ $out == *"wt-cmb  (detached): GitHub lookup of commit ${OLD:0:7} failed: git merge-base --is-ancestor"*"failed (exit 128)"* ]] && [[ $out != *"would remove"* ]]'
+run
+check "without the failure, the newer PR that holds HEAD lets it go" '[[ $out == *"would remove  $W  (detached)  #5"* ]]'
+# What only the worktree holds: an unfinished git operation, and commits that only its HEAD log holds
+setup; mkwt wt-bis feat/bis; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; git -C "$W" bisect start >/dev/null; age "$W"; run
+check "an unfinished bisect keeps a detached worktree" '[[ $out == *"wt-bis  (detached): unfinished git operation: bisect (merged #1)"* ]]'
+setup; mkwt wt-rb feat/rb; pr feat/rb MERGED; mkdir "$(git -C "$W" rev-parse --path-format=absolute --git-path rebase-merge)"; age "$W"; run
+check "an unfinished rebase keeps a branch worktree" '[[ $out == *"wt-rb  feat/rb: unfinished git operation: rebase (merged #1)"* ]]'
+setup; mkwt wt-bis2 feat/bis2; pr feat/bis2 MERGED; orca_row "$W"
+FAKE_PS2_PY="open('$(git -C "$W" rev-parse --path-format=absolute --git-path BISECT_LOG)', 'w').close()" run --apply
+check "a bisect that starts after the scan keeps it" '[ -d "$W" ] && [[ $out == *"wt-bis2  feat/bis2: unfinished git operation: bisect (merged #1)"* ]]'
+setup; mkwt wt-hl feat/hl; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; echo t >> "$W/a.txt"; git -C "$W" commit -qam detached
+git -C "$W" checkout -q --detach "$H"; age "$W"; run --apply
+check "a commit made on a detached HEAD, then left, keeps the worktree" '[ -d "$W" ] && [[ $out == *"wt-hl  (detached): its HEAD log holds 1 commits that no branch, tag or remote branch holds (merged #1)"* ]]'
+setup; mkwt wt-src feat/src; git -C "$M" worktree remove "$W"; W=$T/r/wt-ready; git -C "$M" worktree add -q -b ready-3 "$W" "$H"
+echo t >> "$W/a.txt"; git -C "$W" commit -qam local; git -C "$W" reset -q --hard "$H"; age "$W"; cpr "$H" 7 merged; run --apply
+check "a branch with no PR of its own whose HEAD log holds a dropped commit keeps it, and its branch" '[ -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/ready-3 >/dev/null && [[ $out == *"wt-ready  ready-3: its HEAD log holds 1 commits that no branch, tag or remote branch holds (merged #7)"* ]]'
 setup; mkwt wt-c1 feat/c1; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; git -C "$M" worktree add -q --detach "$T/r/wt-c2" "$H"; age "$T/r/wt-c2"; run
 check "two worktrees at one commit cost one lookup" '[[ $out == *"would remove  $T/r/wt-c1  (detached)  #1"* ]] && [[ $out == *"would remove  $T/r/wt-c2  (detached)  #1"* ]] && [ "$(grep -c "commits/$H/pulls" "$FAKE/gh.log")" -eq 1 ]'
 setup; mkwt wt-sq feat/sq; git -C "$M" worktree remove "$W"; echo s > "$M/s.txt"; git -C "$M" add s.txt; git -C "$M" commit -qm squash; git -C "$M" push -q

@@ -24,12 +24,14 @@ A linked worktree goes only when all six conditions hold:
 For conditions 2 and 3, wtclean first asks for the pull requests from the worktree's branch. When HEAD is detached, or
 no pull request into this repository comes from the branch, it asks GitHub for the pull requests that hold the HEAD
 commit instead. Then any open one keeps the worktree, a fork one too. A commit that GitHub does not know, and any failed
-lookup of a commit, keep the worktree with a reason. Each commit is looked up once per run.
+lookup of a commit, keep the worktree with a reason. Each commit is looked up once per run. A worktree that goes this way
+must also hold no commit in its HEAD log, or in its refs/worktree, refs/bisect and refs/rewritten refs, that no branch,
+tag, remote branch, HEAD or pull request head holds: removal deletes them.
 Build output is prland's list of build and cache folders, plus each path in the repository's local git config key
 wtclean.disposable (multi-valued). Each is a path from the worktree root: a folder ends with /, and anything else names
 one file. Only `git config --local` counts, never a committed file.
 An initialized submodule also keeps a worktree: git will not remove one without --force. So does a sparse checkout,
-whose skip-worktree entries count as local files. Orca listing the worktree twice keeps it too, and so does a child
+whose skip-worktree entries count as local files, and an unfinished bisect, rebase, merge, cherry-pick or revert. Orca listing the worktree twice keeps it too, and so does a child
 workspace that Orca does not list. Another checkout or an Orca workspace inside the worktree keeps it as well, because
 removing the worktree deletes it. The checkout can belong to any scanned repository, and the workspace can be idle. A
 folder above the worktree does not count.
@@ -278,16 +280,25 @@ def gh_answer(r, what):
 def contains(main, repo_slug, head, pr_head, head_known=False):
     """True when head is a pull request's head commit pr_head, or an ancestor of it. Git answers when it has
     pr_head. If not, GitHub's compare API does: HTTP 404 means GitHub has never seen head, so it is not in the PR.
-    When the caller knows that GitHub has head (head_known), a 404 cannot mean that, so it is a ToolError."""
+    When the caller knows that GitHub has head (head_known), a 404 cannot mean that, so it is a ToolError. So is any
+    other answer that is not a yes or a no: a git failure, or a compare answer without a behind_by count."""
     if head == pr_head:
         return True
     if git(main, "cat-file", "-e", pr_head + "^{commit}").returncode == 0:
-        return git(main, "merge-base", "--is-ancestor", head, pr_head).returncode == 0
+        r = git(main, "merge-base", "--is-ancestor", head, pr_head)
+        if r.returncode not in (0, 1):
+            raise ToolError("git merge-base --is-ancestor %s %s failed (exit %d)" % (head[:10], pr_head[:10],
+                                                                                    r.returncode))
+        return r.returncode == 0
     r = run(["gh", "api", "repos/%s/compare/%s...%s" % (repo_slug, head, pr_head)], cwd="/")
     if r.returncode != 0 and "HTTP 404" in r.stderr and not head_known:
         return False
-    answer = gh_answer(r, "gh api compare %s...%s" % (head[:10], pr_head[:10]))
-    return isinstance(answer, dict) and answer.get("behind_by") == 0     # no commit of head is missing from pr_head
+    what = "gh api compare %s...%s" % (head[:10], pr_head[:10])
+    answer = gh_answer(r, what)
+    behind = answer.get("behind_by") if isinstance(answer, dict) else None
+    if not is_count(behind):                                             # a bool is not one: False == 0 in Python
+        raise ToolError("%s gave no behind_by count" % what)
+    return behind == 0                                                   # no commit of head is missing from pr_head
 
 
 def held_by(main, repo_slug, head, prs, head_known=False):
@@ -338,6 +349,8 @@ def rest_pr(p, repo_slug):
     head, base = part(p, "head"), part(p, "base")
     if type(p.get("number")) is not int or not isinstance(head.get("sha"), str):
         raise ToolError("a pull request record has no number or head commit")
+    if not isinstance(p.get("merged_at"), (str, type(None))):
+        raise ToolError("a pull request record has a merged_at that is not a time")
     head_repo = str(part(head, "repo").get("full_name") or "").lower()
     base_repo = str(part(base, "repo").get("full_name") or "").lower()
     closed = p.get("state") == "closed"
@@ -498,6 +511,52 @@ def has_submodules(path):
         if meta.startswith("160000 ") and os.path.lexists(os.path.join(path, name, ".git")):
             return True
     return False
+
+
+# What git leaves in a worktree's own git directory while an operation waits for the user, and the operation's name.
+# Removing the worktree deletes that state, and with it the commits that only the operation holds.
+OPERATIONS = (("BISECT_LOG", "bisect"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase or am"),
+              ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+              ("sequencer", "cherry-pick or revert"))
+
+
+def unfinished(path):
+    """Why a git operation that is not finished keeps the worktree at path, such as a bisect or a rebase, or None.
+    Fails closed."""
+    args = []
+    for name, _ in OPERATIONS:
+        args += ["--git-path", name]
+    r = git(path, "rev-parse", "--path-format=absolute", *args)
+    found = r.stdout.splitlines()
+    if r.returncode or len(found) != len(OPERATIONS):
+        return "git could not check it for an unfinished operation"
+    for fp, (_, what) in zip(found, OPERATIONS):
+        if os.path.lexists(fp):
+            return "unfinished git operation: " + what
+    return None
+
+
+def head_log_only(path, head, pr_head):
+    """Why commits that only the worktree's HEAD log and its own refs hold keep it, or None. Removing a worktree deletes
+    its HEAD log and its refs/worktree, refs/bisect and refs/rewritten refs. A commit made on a detached HEAD, which then
+    moved on, lives only there. A commit that a branch, a tag, a remote branch, head or pr_head holds does not count.
+    A reflog entry whose commit is already gone does not count either. Fails closed."""
+    log = git(path, "reflog", "show", "--format=%H", "HEAD")
+    own = git(path, "for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
+    if log.returncode or own.returncode:
+        return "git could not read its HEAD log"
+    tips = sorted(set(log.stdout.split() + own.stdout.split()))
+    if not tips:
+        return None
+    known = [head] + ([pr_head] if git(path, "cat-file", "-e", pr_head + "^{commit}").returncode == 0 else [])
+    r = git(path, "rev-list", "--count", "--ignore-missing", *tips, "--not", "--branches", "--tags", "--remotes",
+            *known)
+    count = r.stdout.strip()
+    if r.returncode or not count.isdigit():
+        return "git could not read its HEAD log"
+    if int(count):
+        return "its HEAD log holds %s commits that no branch, tag or remote branch holds" % count
+    return None
 
 
 def is_count(value):
@@ -698,7 +757,7 @@ def inside(path, rows, checkouts):
 def keep_reason(path, rows, checkouts):
     """Why conditions 4 to 6, or what lies inside it, keep the worktree at path, or None when they let it go. The first
     failing check gives the reason, in this order: a checkout or Orca workspace inside it, local files, initialized
-    submodules, use, the last 24 hours. classify() asks at scan time, and remove() asks again with fresh rows and a
+    submodules, an unfinished git operation, use, the last 24 hours. classify() asks at scan time, and remove() asks again with fresh rows and a
     fresh list of the repository's checkouts just before a removal. One function serves both, so a new condition
     reaches both."""
     # nothing else lives inside it: the removal would delete that too
@@ -711,6 +770,9 @@ def keep_reason(path, rows, checkouts):
         return "local files: " + local
     if has_submodules(path):
         return "initialized submodules"
+    operation = unfinished(path)
+    if operation:
+        return operation
     # condition 5: nothing uses it
     use = busy(path, rows)
     if use:
@@ -749,6 +811,10 @@ def classify(main, wt, repo_slug, rows, checkouts, by_commit):
         if head not in by_commit:
             by_commit[head] = commit_pr(main, repo_slug, head)
         reason, pr = by_commit[head]
+        # No branch PR vouches for the commits that this worktree made, so its HEAD log must hold no other commit. Any
+        # change to that log changes its mtime too, so the 24-hour check that remove() repeats covers a later change.
+        if not reason:
+            reason = head_log_only(path, head, pr["headRefOid"])
     if reason:
         return reason, pr
     # HEAD is in the merged pull request from here on, so every reason carries pr and the kept line says "merged #N".
