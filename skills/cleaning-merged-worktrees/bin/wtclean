@@ -24,21 +24,23 @@ A linked worktree goes only when all six conditions hold:
 For conditions 2 and 3, wtclean first asks for the pull requests from the worktree's branch. When HEAD is detached, or
 no pull request into this repository comes from the branch, it asks GitHub for the pull requests that hold the HEAD
 commit instead. Then any open one keeps the worktree, a fork one too. A commit that GitHub does not know, and any failed
-lookup of a commit, keep the worktree with a reason. Each commit is looked up once per run. A worktree that goes this way
-must also hold no commit in its HEAD log, or in its refs/worktree, refs/bisect and refs/rewritten refs, that no branch,
-tag, remote branch, HEAD or pull request head holds: removal deletes them.
+lookup of a commit, keep the worktree with a reason. Each commit is looked up once per run. A worktree that goes this
+way must also hold no commit that no branch, tag, remote branch, HEAD or pull request head holds, in what its removal
+deletes: its HEAD log (old and new IDs), its refs/worktree, refs/bisect and refs/rewritten refs and their logs, and
+ORIG_HEAD.
 Build output is prland's list of build and cache folders, plus each path in the repository's local git config key
 wtclean.disposable (multi-valued). Each is a path from the worktree root: a folder ends with /, and anything else names
 one file. Only `git config --local` counts, never a committed file.
 An initialized submodule also keeps a worktree: git will not remove one without --force. So does a sparse checkout,
-whose skip-worktree entries count as local files, and an unfinished bisect, rebase, merge, cherry-pick or revert. Orca listing the worktree twice keeps it too, and so does a child
-workspace that Orca does not list. Another checkout or an Orca workspace inside the worktree keeps it as well, because
-removing the worktree deletes it. The checkout can belong to any scanned repository, and the workspace can be idle. A
-folder above the worktree does not count.
+whose skip-worktree entries count as local files, and an unfinished bisect, rebase, merge, cherry-pick or revert. Orca
+listing the worktree twice keeps it too, and so does a child workspace that Orca does not list. Another checkout or an
+Orca workspace inside the worktree keeps it as well, because removing the worktree deletes it. The checkout can belong
+to any scanned repository, and the workspace can be idle. A folder above the worktree does not count.
 Every other worktree stays, with its reason. A problem with one worktree is a reason to keep it, not an error.
---apply checks conditions 4 to 6, and what lies inside the worktree, again just before each removal, and a worktree that
-fails that check stays. It removes a worktree that Orca lists with Orca's worktree rm, and any other with git worktree
-remove. A worktree that git refuses to remove stays too.
+--apply checks conditions 4 to 6, the commits that only the worktree holds (when the pull request came from the HEAD
+commit), an unfinished git operation, and what lies inside the worktree, again just before each removal. A worktree
+that fails that check stays. It removes a worktree that Orca lists with Orca's worktree rm, and any other with git
+worktree remove. A worktree that git refuses to remove stays too.
 Errors are failures of gh, the Orca CLI, git worktree list or wtclean itself, and the run stops at the first one. Orca's
 worktree list is an error when it looks cut off or is for another host. It is also an error when any field that a row
 needs is missing or unusable. So is a failure of Orca's worktree rm, which can mean that Orca is down. An error during a
@@ -356,7 +358,7 @@ def rest_pr(p, repo_slug):
     closed = p.get("state") == "closed"
     return {"number": p["number"], "headRefOid": head["sha"], "mergedAt": p.get("merged_at"),
             "state": ("MERGED" if p.get("merged_at") else "CLOSED") if closed else "OPEN",
-            "isCrossRepository": not (head_repo == base_repo == repo_slug.lower())}
+            "isCrossRepository": not (head_repo == base_repo == repo_slug.lower()), "viaCommit": True}
 
 
 def commit_pr(main, repo_slug, head):
@@ -536,26 +538,52 @@ def unfinished(path):
     return None
 
 
-def head_log_only(path, head, pr_head):
-    """Why commits that only the worktree's HEAD log and its own refs hold keep it, or None. Removing a worktree deletes
-    its HEAD log and its refs/worktree, refs/bisect and refs/rewritten refs. A commit made on a detached HEAD, which then
-    moved on, lives only there. A commit that a branch, a tag, a remote branch, head or pr_head holds does not count.
-    A reflog entry whose commit is already gone does not count either. Fails closed."""
-    log = git(path, "reflog", "show", "--format=%H", "HEAD")
-    own = git(path, "for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
-    if log.returncode or own.returncode:
-        return "git could not read its HEAD log"
-    tips = sorted(set(log.stdout.split() + own.stdout.split()))
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def own_commits(path, pr_head):
+    """Why commits that only the worktree at path holds keep it, or None. Removing a worktree deletes its own git
+    directory: its HEAD log, its refs/worktree, refs/bisect and refs/rewritten refs and their logs, and ORIG_HEAD. A
+    commit made on a detached HEAD, which then moved on, lives only there. Each log entry holds a commit as its new ID,
+    and the oldest entry left after expiry can hold one only as its old ID, so both count. A commit that a branch, a
+    tag, a remote branch, HEAD or pr_head holds does not count, nor does one that is already gone. Fails closed."""
+    gitdir = git(path, "rev-parse", "--absolute-git-dir")
+    refs = git(path, "for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
+    if gitdir.returncode or refs.returncode or not gitdir.stdout.strip():
+        return "git could not read its own logs and refs"
+    gitdir = gitdir.stdout.strip()
+    logs = os.path.join(gitdir, "logs")
+    tips = set(refs.stdout.split())
+    orig = os.path.join(gitdir, "ORIG_HEAD")         # there only after a reset, a merge or the like
+    files = [orig]
+
+    def unreadable(error):
+        raise error
+    try:
+        for top, _, names in os.walk(logs, onerror=unreadable):
+            files += [os.path.join(top, n) for n in names]
+    except OSError as e:
+        if not (isinstance(e, FileNotFoundError) and e.filename == logs):   # no logs folder at all is fine
+            return "git could not read its own logs and refs"
+    try:
+        for fp in files:
+            if fp == orig and not os.path.lexists(fp):
+                continue
+            with open(fp, errors="replace") as f:
+                for line in f:                       # a log line: <old ID> <new ID> <who> <when>\t<message>
+                    tips.update(t for t in line.split()[:2] if OBJECT_ID.fullmatch(t) and t.strip("0"))
+    except OSError:
+        return "git could not read its own logs and refs"
     if not tips:
         return None
-    known = [head] + ([pr_head] if git(path, "cat-file", "-e", pr_head + "^{commit}").returncode == 0 else [])
-    r = git(path, "rev-list", "--count", "--ignore-missing", *tips, "--not", "--branches", "--tags", "--remotes",
-            *known)
+    known = ["HEAD"] + ([pr_head] if git(path, "cat-file", "-e", pr_head + "^{commit}").returncode == 0 else [])
+    r = git(path, "rev-list", "--count", "--ignore-missing", *sorted(tips), "--not", "--branches", "--tags",
+            "--remotes", *known)
     count = r.stdout.strip()
     if r.returncode or not count.isdigit():
-        return "git could not read its HEAD log"
+        return "git could not read its own logs and refs"
     if int(count):
-        return "its HEAD log holds %s commits that no branch, tag or remote branch holds" % count
+        return "its own logs and refs hold %s commits that no branch, tag or remote branch holds" % count
     return None
 
 
@@ -754,12 +782,18 @@ def inside(path, rows, checkouts):
     return None
 
 
-def keep_reason(path, rows, checkouts):
+def keep_reason(path, rows, checkouts, own_pr_head=None):
     """Why conditions 4 to 6, or what lies inside it, keep the worktree at path, or None when they let it go. The first
-    failing check gives the reason, in this order: a checkout or Orca workspace inside it, local files, initialized
-    submodules, an unfinished git operation, use, the last 24 hours. classify() asks at scan time, and remove() asks again with fresh rows and a
-    fresh list of the repository's checkouts just before a removal. One function serves both, so a new condition
-    reaches both."""
+    failing check gives the reason, in this order: commits that only it holds (own_commits(), asked only when the pull
+    request came from the HEAD commit, with own_pr_head as that pull request's head), a checkout or Orca workspace
+    inside it, local files, initialized submodules, an unfinished git operation, use, the last 24 hours. classify()
+    asks at scan time, and remove() asks again with fresh rows and a fresh list of the repository's checkouts just
+    before a removal. One function serves both, so a new condition reaches both."""
+    # no branch PR vouches for the commits that this worktree made, so nothing else may hold one
+    if own_pr_head:
+        own = own_commits(path, own_pr_head)
+        if own:
+            return own
     # nothing else lives inside it: the removal would delete that too
     nested = inside(path, rows, checkouts)
     if nested:
@@ -811,14 +845,15 @@ def classify(main, wt, repo_slug, rows, checkouts, by_commit):
         if head not in by_commit:
             by_commit[head] = commit_pr(main, repo_slug, head)
         reason, pr = by_commit[head]
-        # No branch PR vouches for the commits that this worktree made, so its HEAD log must hold no other commit. Any
-        # change to that log changes its mtime too, so the 24-hour check that remove() repeats covers a later change.
-        if not reason:
-            reason = head_log_only(path, head, pr["headRefOid"])
     if reason:
         return reason, pr
     # HEAD is in the merged pull request from here on, so every reason carries pr and the kept line says "merged #N".
-    return keep_reason(path, rows, checkouts), pr
+    return keep_reason(path, rows, checkouts, own_head(pr)), pr
+
+
+def own_head(pr):
+    """The head of a pull request that came from the HEAD commit (rest_pr() marks it), for keep_reason(), else None."""
+    return pr["headRefOid"] if pr.get("viaCommit") else None
 
 
 def branch_note(main, branch, pr_head):
@@ -853,7 +888,7 @@ def remove(main, wt, pr, cli, checkouts):
     rows = orca_rows(cli)                                # a new read: an agent may have started since the scan
     checkouts = dict(checkouts)                          # and a checkout may have been added inside it. Other
     checkouts[main] = checkout_paths(main)               # repositories' lists are from the start of the run.
-    reason = keep_reason(path, rows, checkouts)          # the checks of classify(), on the new reads
+    reason = keep_reason(path, rows, checkouts, own_head(pr))   # the checks of classify(), on the new reads
     if reason:
         return False, reason
     found = rows["by_path"].get(os.path.realpath(path), [])     # busy() has kept a path that Orca lists twice

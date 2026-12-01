@@ -523,7 +523,7 @@ git -C "$W" checkout -q --detach "$OLD"; age "$W"; cpr "$OLD" 1 merged; cpr "$OL
 check "a git merge-base failure keeps it, even when an older merged PR holds HEAD" '[[ $out == *"wt-cmb  (detached): GitHub lookup of commit ${OLD:0:7} failed: git merge-base --is-ancestor"*"failed (exit 128)"* ]] && [[ $out != *"would remove"* ]]'
 run
 check "without the failure, the newer PR that holds HEAD lets it go" '[[ $out == *"would remove  $W  (detached)  #5"* ]]'
-# What only the worktree holds: an unfinished git operation, and commits that only its HEAD log holds
+# What only the worktree holds: an unfinished git operation, and commits that only its own logs and refs hold
 setup; mkwt wt-bis feat/bis; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; git -C "$W" bisect start >/dev/null; age "$W"; run
 check "an unfinished bisect keeps a detached worktree" '[[ $out == *"wt-bis  (detached): unfinished git operation: bisect (merged #1)"* ]]'
 setup; mkwt wt-rb feat/rb; pr feat/rb MERGED; mkdir "$(git -C "$W" rev-parse --path-format=absolute --git-path rebase-merge)"; age "$W"; run
@@ -533,10 +533,20 @@ FAKE_PS2_PY="open('$(git -C "$W" rev-parse --path-format=absolute --git-path BIS
 check "a bisect that starts after the scan keeps it" '[ -d "$W" ] && [[ $out == *"wt-bis2  feat/bis2: unfinished git operation: bisect (merged #1)"* ]]'
 setup; mkwt wt-hl feat/hl; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; echo t >> "$W/a.txt"; git -C "$W" commit -qam detached
 git -C "$W" checkout -q --detach "$H"; age "$W"; run --apply
-check "a commit made on a detached HEAD, then left, keeps the worktree" '[ -d "$W" ] && [[ $out == *"wt-hl  (detached): its HEAD log holds 1 commits that no branch, tag or remote branch holds (merged #1)"* ]]'
+check "a commit made on a detached HEAD, then left, keeps the worktree" '[ -d "$W" ] && [[ $out == *"wt-hl  (detached): its own logs and refs hold 1 commits that no branch, tag or remote branch holds (merged #1)"* ]]'
 setup; mkwt wt-src feat/src; git -C "$M" worktree remove "$W"; W=$T/r/wt-ready; git -C "$M" worktree add -q -b ready-3 "$W" "$H"
 echo t >> "$W/a.txt"; git -C "$W" commit -qam local; git -C "$W" reset -q --hard "$H"; age "$W"; cpr "$H" 7 merged; run --apply
-check "a branch with no PR of its own whose HEAD log holds a dropped commit keeps it, and its branch" '[ -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/ready-3 >/dev/null && [[ $out == *"wt-ready  ready-3: its HEAD log holds 1 commits that no branch, tag or remote branch holds (merged #7)"* ]]'
+check "a branch with no PR of its own whose HEAD log holds a dropped commit keeps it, and its branch" '[ -d "$W" ] && git -C "$M" rev-parse -q --verify refs/heads/ready-3 >/dev/null && [[ $out == *"wt-ready  ready-3: its own logs and refs hold 1 commits that no branch, tag or remote branch holds (merged #7)"* ]]'
+setup; mkwt wt-old feat/old; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; echo t >> "$W/a.txt"; git -C "$W" commit -qam detached
+git -C "$W" checkout -q --detach "$H"; LOG=$(git -C "$W" rev-parse --path-format=absolute --git-path logs/HEAD)
+python3 -c 'import sys; f = sys.argv[1]; kept = open(f).readlines()[-1:]; open(f, "w").writelines(kept)' "$LOG"; age "$W"; run
+check "a commit that only the old ID of the last HEAD log entry holds keeps it" '[ "$(wc -l < "$LOG")" -eq 1 ] && [[ $out == *"wt-old  (detached): its own logs and refs hold 1 commits"* ]]'
+setup; mkwt wt-orig feat/orig; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; echo t >> "$W/a.txt"; git -C "$W" commit -qam detached
+git -C "$W" reset -q --hard "$H"; command rm -f -- "$(git -C "$W" rev-parse --path-format=absolute --git-path logs/HEAD)"; age "$W"; run
+check "a commit that only ORIG_HEAD holds keeps it" '[[ $out == *"wt-orig  (detached): its own logs and refs hold 1 commits"* ]]'
+setup; mkwt wt-pref feat/pref; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; orca_row "$W"; D=$(git -C "$M" commit-tree -p "$H" -m saved "$H^{tree}")
+FAKE_PS2_PY="subprocess.run([os.environ['REAL_GIT'], '-C', '$W', 'update-ref', 'refs/worktree/saved', '$D'])" run --apply
+check "a refs/worktree ref made after the scan keeps it" '[ -d "$W" ] && [[ $out == *"wt-pref  (detached): its own logs and refs hold 1 commits that no branch, tag or remote branch holds (merged #1)"* ]] && ! grep -q "worktree rm" "$FAKE/orca.log"'
 setup; mkwt wt-c1 feat/c1; cpr "$H" 1 merged; git -C "$W" checkout -q --detach; age "$W"; git -C "$M" worktree add -q --detach "$T/r/wt-c2" "$H"; age "$T/r/wt-c2"; run
 check "two worktrees at one commit cost one lookup" '[[ $out == *"would remove  $T/r/wt-c1  (detached)  #1"* ]] && [[ $out == *"would remove  $T/r/wt-c2  (detached)  #1"* ]] && [ "$(grep -c "commits/$H/pulls" "$FAKE/gh.log")" -eq 1 ]'
 setup; mkwt wt-sq feat/sq; git -C "$M" worktree remove "$W"; echo s > "$M/s.txt"; git -C "$M" add s.txt; git -C "$M" commit -qm squash; git -C "$M" push -q

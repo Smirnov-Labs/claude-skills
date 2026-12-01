@@ -39,13 +39,19 @@ For conditions 2 and 3, wtclean first asks GitHub for the pull requests from the
 
 Any open pull request that holds the commit keeps the worktree, from a fork or not. A commit that GitHub does not know keeps it, and so does a failed lookup. wtclean looks up each commit once per run, so ten worktrees at one commit cost one call.
 
-No branch PR vouches for the commits that such a worktree made. So it also stays when its HEAD log holds a commit that no branch, tag, remote branch, HEAD or PR head holds. A commit made on a detached HEAD, which then moved on, lives only in that log. Removing the worktree deletes the log. Its own `refs/worktree`, `refs/bisect` and `refs/rewritten` refs count the same way.
+No branch PR vouches for the commits that such a worktree made. So it also stays when its own logs and refs hold a commit that no branch, tag, remote branch, HEAD or PR head holds. A commit made on a detached HEAD, which then moved on, lives only there, and removing the worktree deletes them. wtclean reads:
+
+- its HEAD log, with the old and the new commit of each entry,
+- its own `refs/worktree`, `refs/bisect` and `refs/rewritten` refs, and their logs,
+- its `ORIG_HEAD`.
+
+`--apply` reads them again just before the removal.
 
 An initialized submodule keeps a worktree, because git will not remove one without `--force`. So does a sparse checkout, because its skip-worktree entries count as local files. An unfinished bisect, rebase, merge, cherry-pick or revert keeps it too, because removing the worktree deletes that state. Orca listing the worktree twice keeps it too, and so does a child workspace that Orca does not list. Another checkout or an Orca workspace inside the worktree keeps it as well, because removing the worktree deletes it. The checkout can belong to any scanned repository, and the workspace can be idle. A folder above the worktree does not count. A problem with one worktree is a reason to keep it, not an error.
 
 For each worktree that can go, `--apply` does this:
 
-1. It checks conditions 4 to 6 again, with an unfinished git operation and what lies inside the worktree. A worktree that fails the check stays. A new commit in the HEAD log also changes the log's time, so the 24-hour check catches it.
+1. It checks conditions 4 to 6 again, with an unfinished git operation and what lies inside the worktree. When the PR came from the HEAD commit, it also checks again for commits that only the worktree holds. A worktree that fails the check stays.
 2. It removes the worktree with Orca's `worktree rm` if Orca lists it, and with `git worktree remove` if not. A worktree that git refuses to remove stays.
 3. It deletes the local branch, but only when the branch is at the PR head and no other worktree has it checked out. The rule is the same for a branch of another name. Its commit stays on GitHub as the pull request's head. A detached worktree has no branch to delete.
 
@@ -114,7 +120,7 @@ A `kept` line gives one reason. The first failing check names it, in this order:
 | `open pull request #<n>` | The branch has an open PR, or the HEAD commit is in one. |
 | `no merged pull request` | GitHub has no merged PR from this branch into this repository, and none that holds the HEAD commit. A fork PR does not count. |
 | `commits not in the pull request` | HEAD holds a commit that no merged PR holds. A detached worktree at a squash commit on `main` gets this reason: the PR that it came from does not hold that commit. |
-| `its HEAD log holds <n> commits that no branch, tag or remote branch holds` | The PR came from the HEAD commit, not the branch, and the worktree's HEAD log or its own refs hold commits that nothing else holds. Removing the worktree loses them. `git could not read its HEAD log` keeps it too. |
+| `its own logs and refs hold <n> commits that no branch, tag or remote branch holds` | The PR came from the HEAD commit, not the branch. The worktree's HEAD log, its own refs or its `ORIG_HEAD` hold commits that nothing else holds. Removing the worktree loses them. `git could not read its own logs and refs` keeps it too. |
 | `another checkout lies inside it: <path>` | The main checkout or a linked worktree of a scanned repository is inside this worktree. Removing this worktree deletes it. |
 | `an Orca workspace lies inside it: <path>` | Orca lists a workspace inside this worktree, whether or not it is in use. Removing this worktree deletes it. |
 | `local files: ...` | Condition 4 fails. The rest says why: `<n> changed tracked files`, `<n> untracked files`, `ignored files that are not build output: <names>`, `<n> tracked files are marked assume-unchanged or skip-worktree, so status cannot vouch for them`, `git could not inspect it` or `git could not read its index flags`. |
@@ -188,7 +194,7 @@ After a run, the workspace comment reads `wtclean <YYYY-MM-DD>: R removed, M mer
 - Ignored files inside `node_modules`, `dist`, `build` and the rest of `prland`'s list of build and cache folders count as build output, and go with the worktree. So do the files that `flutter pub get` and `flutter build` write, such as `.dart_tool/` and `GeneratedPluginRegistrant.java`, and the repository's `wtclean.disposable` paths. An Android `local.properties` counts only when it holds just the keys that Android Studio and Flutter write, such as `sdk.dir` and `flutter.sdk`. Any other key, an API key for one, keeps the worktree. A folder that is not on the list counts when every ignored file in it counts. If one does not, the `kept` line names that file, not the folder.
 - A failed lookup of a HEAD commit keeps the worktree with its reason, but it is not an error. So `--check` does not count it, and the weekly run can skip a week when every lookup failed. Read the `kept` lines of a dry run.
 - A squash merge makes a new commit on `main`, and its PR does not hold that commit. So a detached worktree at a commit on `main` stays, with `commits not in the pull request`.
-- wtclean reads the HEAD log only when the PR came from the HEAD commit. For a branch with its own merged PR, a commit that was made on a detached HEAD there, and then left, goes with the worktree. So does a commit that a reset dropped from the branch.
+- wtclean reads the worktree's own logs and refs only when the PR came from the HEAD commit. For a branch with its own merged PR, a commit that was made on a detached HEAD there, and then left, goes with the worktree. So does a commit that a reset dropped from the branch.
 - For a commit that is already on the default branch, GitHub lists only the merged PR that brought it there, not open ones. So an open PR into another branch that holds the commit does not keep the worktree. Every commit of such a worktree is on the default branch, so its removal loses no commit.
 - wtclean does not see a checkout of a repository that it does not scan, when that checkout lies inside a worktree's build or cache folder, or inside a `wtclean.disposable` folder. The checkout goes with the worktree.
 - On an older Orca server, one that cannot be told to keep the branch, Orca's `worktree rm` follows Orca's own branch rule. It can delete a merged local branch, and Orca's code suggests that it can also prune stale worktree entries. wtclean's branch rule and its promise never to prune cover only the commands that wtclean runs.
