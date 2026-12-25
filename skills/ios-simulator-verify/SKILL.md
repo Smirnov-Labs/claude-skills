@@ -1,6 +1,6 @@
 ---
 name: ios-simulator-verify
-description: Use when checking that an iOS app builds, launches and renders on a simulator, taking simulator screenshots in light or dark mode or at a Dynamic Type size, running an Xcode scheme's tests on a simulator, or before you run xcrun simctl against a booted or shared simulator.
+description: Use when checking that an iOS app builds, launches and renders on a simulator, taking simulator screenshots in light or dark mode, at a Dynamic Type size or of several screens, tapping, typing, switching tabs, rotating or reading the accessibility tree in a simulator app, running an Xcode scheme's tests on a simulator, or before you run xcrun simctl against a booted or shared simulator.
 ---
 
 # iOS simulator verify
@@ -60,6 +60,46 @@ xcrun simctl shutdown <UDID>; xcrun simctl delete <UDID>
 ```
 
 Dynamic Type sizes, smallest first: `extra-small`, `small`, `medium`, `large` (the default), `extra-large`, `extra-extra-large`, `extra-extra-extra-large`, then `accessibility-medium`, `accessibility-large`, `accessibility-extra-large`, `accessibility-extra-extra-large`, `accessibility-extra-extra-extra-large`. An app that does not watch for size changes keeps the old size until it launches again. So set the size before launch, as `--content-size` does, or launch the app again after you change it: `xcrun simctl terminate <UDID> <bundle ID>`, then `xcrun simctl launch <UDID> <bundle ID>`.
+
+## Drive the UI
+
+### Several screens: launch arguments first
+
+To capture several screens or tabs, add a launch argument that opens each screen, and run once per screen. Launch arguments always reach the same screen, and a layout change cannot break them. It is also faster than tapping through the app. The app reads them from `ProcessInfo.processInfo.arguments`. Each `-key value` pair, such as `-screen settings`, also reaches `UserDefaults` under its key.
+
+```sh
+ios-sim-verify --config <file> --appearance both --launch-args '-demo YES -screen settings' --screenshot-dir /tmp/shots/settings
+ios-sim-verify --config <file> --launch-args '-demo YES -screen settings' --content-size accessibility-extra-large --screenshot-dir /tmp/shots/settings
+```
+
+The file names hold the appearance and the size, so one folder per screen keeps every shot.
+
+### Taps, typing, tabs, rotation and the accessibility tree
+
+Inside Orca, use Orca's emulator commands on a kept simulator. Orca's `orca-emulator` skill lists them all. The simulator must be on the Mac that runs Orca.
+
+```sh
+ios-sim-verify --config <file> --keep-sim        # prints: kept simulator <UDID>
+orca emulator attach <UDID>
+orca emulator ax --device <UDID> --json          # the accessibility tree; frames are 0..1 from the top left
+orca emulator tap 0.5 0.95 --device <UDID>       # the center of a frame: x + width/2, y + height/2
+orca emulator type 'hello' --device <UDID>
+orca emulator gesture '[{"type":"begin","x":0.5,"y":0.8},{"type":"move","x":0.5,"y":0.4},{"type":"end","x":0.5,"y":0.2}]' --device <UDID>
+orca emulator rotate landscape_left --device <UDID>
+orca emulator button home --device <UDID>
+xcrun simctl io <UDID> screenshot /tmp/shots/after-tap.png
+orca emulator kill --device <UDID>               # always, before you delete the simulator
+xcrun simctl shutdown <UDID>; xcrun simctl delete <UDID>
+```
+
+1. Find the element in the `ax` output. Do not guess coordinates from a screenshot.
+2. Tap the center of its frame. To switch tabs, tap the tab's button the same way.
+3. Take a screenshot after each step and look at it.
+4. When you are done, run `orca emulator kill --device <UDID>` first. Then shut down and delete the simulator. A helper that still runs holds the device until Orca quits.
+
+If `tap`, `type` or `gesture` fails with `emulator_input_blocked`, Xcode's DeviceHub is open and takes the input. Quit DeviceHub. That shuts the simulator down, so attach again and launch the app again: `xcrun simctl launch <UDID> <bundle ID>`.
+
+Outside Orca, write the steps as an XCUITest in the app's UI test target, and run it with `ios-sim-verify --test`. Do not write a Python or AppleScript script that clicks the simulator window.
 
 ## Common mistakes
 
