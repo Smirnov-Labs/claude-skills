@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # prbots — what Codex, the Architecture Review (SAR) and CI said on a GitHub PR,
-# plus `prbots wait`: block until they have reported on the PR's HEAD commit.
+# plus `prbots wait`: block until they have reported on the PR's HEAD commit, and
+# `prbots list`: the state of many PRs, one line each, from batched GraphQL calls.
 #
 # Replaces the hand-rolled `until gh api …; do sleep 30; done` pollers that agent
 # sessions re-derive on every push (and get subtly wrong — see SIGNALS).
@@ -28,6 +29,10 @@
 #          an "@architect-run" comment — never on push. Fresh <=> posted after HEAD's commit.
 #   CI     HEAD commit's check runs + statuses (architecture-review checks excluded).
 #   Logins: REST says "chatgpt-codex-connector[bot]"; GraphQL / `gh pr view` drop "[bot]".
+#   Reads  `gh api graphql` exits 1 when the answer has errors, data or not. A PR or repo that
+#          does not exist is a NOT_FOUND error beside the other PRs' data. A rate limit is an
+#          answer without data. mergeable is UNKNOWN while GitHub computes it, and stays a stale
+#          CONFLICTING on old merged PRs, so it is shown only for open ones.
 #
 # Read-only, except `wait --trigger`, which posts the trigger comment once per HEAD.
 set -euo pipefail
@@ -44,11 +49,16 @@ USAGE
   prbots [status] [PR] [-R owner/repo] [--need LIST] [--full] [--json]
   prbots wait [PR] [-R owner/repo] [--need LIST] [--trigger] [--sha SHA]
               [--timeout DUR] [--interval SEC] [--full] [--json]
+  prbots list [PR ...] [URL ...] [-R owner/repo ...] [--author LOGIN | --mine]
+              [--state open|closed|merged|all] [--limit N] [--json]
 
   PR is a number or a PR URL (default: the current branch's PR); -R defaults to the
   current repo.
 
 STATUS (default) — one compact digest, then a verdict line:
+  PR #n · title · repo · OPEN [(draft)] | MERGED/CLOSED <time> · HEAD sha · branch → base
+         · can merge | no conflicts[, blocked|behind|unstable] | conflicts | mergeable unknown
+         · approved | changes requested | needs review | no review rule
   codex  ✓ clean @sha | ✗ N findings @sha (+ one line each) | ✗ review failed @sha
          | … running | ⧗ HEAD not reviewed
   sar    ✓/⚠/✗ <verdict> · severity n/4 · blockers b · time [· STALE (before HEAD)]
@@ -74,9 +84,25 @@ WAIT — block until every needed bot has reported on HEAD, then print the diges
   --interval S   poll every S seconds (default 30; one GraphQL call each)
   --dry-run      with --trigger: print the trigger comment instead of posting it
 
+LIST — one line per PR, then a line of totals:
+  repo#n  state  head  checks  unresolved threads  review  merge  updated  title
+  PRs you name: numbers (all in the one -R repo, default the current repo) and PR URLs
+  from any repos. With no numbers, each -R lists that repo's PRs, newest update first
+  (no PRs named and no -R: the current repo's). Filters apply to -R listings only:
+  --author LOGIN | --mine   PRs by LOGIN, or by you
+  --state S      open (default) | closed (closed or merged) | merged | all
+  --limit N      list at most N PRs from the -R listings (default 50, at most 1000); the
+                 totals line says how many matched
+  checks: ✓ N passed | ✗ <failing names> [· k pending] | … k/N pending | no checks.
+  One GraphQL call per 50 PRs named or listed, and one more round only for a PR with over
+  100 checks or review threads. A PR opened seconds ago may be missing from a -R listing
+  until GitHub's search index has it; name it to read it directly.
+
 OUTPUT  --full adds the finding bodies and the full SAR; --json emits the machine payload.
 EXIT    status: 0 digest printed.  wait: 0 CLEAN · 1 FIX/BLOCK · 2 still PENDING (timed
         out, review never triggered or failed again, or PR closed).  3 usage / API error.
+        list: 0 every PR read · 1 a PR you named does not exist (the rest are printed)
+        · 3 usage / API error. A rate limit or a failed read is always exit 3.
 EOF
 }
 
@@ -97,53 +123,119 @@ command -v gh >/dev/null || die "gh not found"
 command -v jq >/dev/null || die "jq not found"
 
 CMD=status PR="" REPO="" NEED="" EXPECT="" TRIGGER=0 DRY=0 JSON=0 FULL=0 TIMEOUT=1800 INTERVAL=30
+# list takes many PRs and repos: newline-separated, since bash 3.2 has no safe empty arrays under set -u
+LREPOS="" LNUMS="" LURLS="" NREPOS=0 NNUMS=0 NURLS=0 AUTHOR="" STATE="" LIMIT="" FILTERED=0 BOTFLAG=""
 case ${1:-} in
-  status | wait) CMD=$1; shift ;;
+  status | wait | list) CMD=$1; shift ;;
   help | -h | --help) usage; exit 0 ;;
 esac
 while (($#)); do
   case $1 in
-    -R | --repo) REPO=${2:?}; shift 2 ;;
-    --need) NEED=${2:?}; shift 2 ;;
-    --sha) EXPECT=${2:?}; shift 2 ;;
-    --timeout) TIMEOUT=$(dur "${2:?}"); shift 2 ;;
-    --interval) INTERVAL=$(dur "${2:?}"); shift 2 ;;
-    --trigger) TRIGGER=1; shift ;;
-    --dry-run) DRY=1; shift ;;
+    -R | --repo) REPO=${2:?}; LREPOS+="$2"$'\n'; NREPOS=$((NREPOS + 1)); shift 2 ;;
+    --author) [[ -z $AUTHOR ]] || die "give one of --author or --mine"; AUTHOR=${2:?}; FILTERED=1; shift 2 ;;
+    --mine) [[ -z $AUTHOR ]] || die "give one of --author or --mine"; AUTHOR=@me; FILTERED=1; shift ;;
+    --state) STATE=${2:?}; FILTERED=1; shift 2 ;;
+    --limit) LIMIT=${2:?}; FILTERED=1; shift 2 ;;
+    --need) NEED=${2:?}; BOTFLAG=$1; shift 2 ;;
+    --sha) EXPECT=${2:?}; BOTFLAG=$1; shift 2 ;;
+    --timeout) TIMEOUT=$(dur "${2:?}"); BOTFLAG=$1; shift 2 ;;
+    --interval) INTERVAL=$(dur "${2:?}"); BOTFLAG=$1; shift 2 ;;
+    --trigger) TRIGGER=1; BOTFLAG=$1; shift ;;
+    --dry-run) DRY=1; BOTFLAG=$1; shift ;;
     --json) JSON=1; shift ;;
-    --full) FULL=1; shift ;;
+    --full) FULL=1; BOTFLAG=$1; shift ;;
     -h | --help) usage; exit 0 ;;
     https://github.com/*/pull/*)
       REPO=$(sed -E 's#https://github.com/([^/]+/[^/]+)/pull/.*#\1#' <<<"$1")
-      PR=$(sed -E 's#.*/pull/([0-9]+).*#\1#' <<<"$1"); shift ;;
-    [0-9]*) PR=$1; shift ;;
+      PR=$(sed -E 's#.*/pull/([0-9]+).*#\1#' <<<"$1")
+      LURLS+="$REPO $PR"$'\n'; NURLS=$((NURLS + 1)); shift ;;
+    [0-9]*)
+      case $1 in *[!0-9]*) die "not a PR number: $1" ;; esac
+      PR=$1; LNUMS+="$1"$'\n'; NNUMS=$((NNUMS + 1)); shift ;;
     *) die "unknown argument: $1 (see prbots --help)" ;;
   esac
 done
 [[ $NEED == all ]] && NEED=codex,sar,ci
-
-AUTO_REPO=0
-if [[ -z $REPO ]]; then
-  REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) || die "not in a GitHub repo; pass -R owner/repo"
-  AUTO_REPO=1
+if [[ $CMD != list ]]; then
+  ((FILTERED == 0)) || die "--author, --mine, --state and --limit are for prbots list"
+  ((NNUMS + NURLS <= 1 && NREPOS <= 1)) || die "$CMD reads one PR; for several, run: prbots list"
+elif [[ -n $BOTFLAG ]]; then
+  die "$BOTFLAG is for prbots status and wait; list reads the PRs' state, not the bots"
 fi
-if [[ -z $PR ]]; then
-  PR=$(gh pr view --json number -q .number 2>/dev/null) || die "no PR for the current branch; pass a PR number"
-fi
-OWNER=${REPO%%/*} NAME=${REPO#*/}
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+GQL_CALLS=0
 
-QUERY='query($o:String!,$n:String!,$p:Int!,$c:String){repository(owner:$o,name:$n){pullRequest(number:$p){
-number url state isDraft createdAt headRefName headRefOid
+# One GraphQL call, answer -> $1. A failed read (rate limit, auth, network) is an error, never an
+# empty answer. ALLOW_MISSING=1 ($2) lets NOT_FOUND through: a PR or repo the caller named that
+# does not exist, which `gh api graphql` reports beside the data of the rest (and exits 1).
+gql() {
+  local out=$1 allow=$2 rc=0 msg; shift 2
+  GQL_CALLS=$((GQL_CALLS + 1))
+  gh api graphql "$@" >"$out" 2>"$TMP/gql.err" </dev/null || rc=$?
+  if ! jq -e 'type == "object"' "$out" >/dev/null 2>&1; then
+    die "GitHub read failed (gh exit $rc): $(tr '\n' ' ' <"$TMP/gql.err" | cut -c1-300)"
+  fi
+  msg=$(jq -r --argjson allow "$allow" '
+    if (.data | type) != "object" then (.errors[0].message // .message // "the answer has no data")
+    else [.errors[]? | select($allow == 0 or .type != "NOT_FOUND")][0] | if . then .message // "unknown error" else empty end end' "$out") ||
+    die "GitHub read failed: an answer prbots cannot read"
+  if [[ -n $msg ]]; then
+    case $msg in *[Rr]ate\ limit* | *too\ quickly*) msg+=" (rate limited: see gh api rate_limit for the reset time)" ;; esac
+    die "GitHub read failed: $msg"
+  fi
+  ((rc == 0)) || [[ $(jq '.errors | length' "$out") -gt 0 ]] || die "GitHub read failed (gh exit $rc): $(tr '\n' ' ' <"$TMP/gql.err" | cut -c1-300)"
+}
+
+# Check results and review threads come 100 a page. follow_up fetches the rest for the PR nodes in
+# the JSON array file $1, in place: one batched call per round (50 pages each), at most 10 rounds.
+# Whatever is still unread after that keeps hasNextPage, and the output says the count is a minimum.
+CTX_FIELDS='__typename ...on CheckRun{name status conclusion startedAt checkSuite{workflowRun{event workflow{name}}}}
+...on StatusContext{context state createdAt}'
+follow_up() {
+  local f=$1 round=0 i line
+  while ((round < 10)); do
+    round=$((round + 1))
+    # one query per line, as a JSON string: a query can hold newlines
+    jq -c --arg ctx "$CTX_FIELDS" '
+      [to_entries[] | .key as $i | .value as $p | ($p.commits.nodes[0].commit // {}) as $cm
+       | (if $p.reviewThreads.pageInfo.hasNextPage == true then
+            "t\($i): node(id:\($p.id | tojson)){...on PullRequest{reviewThreads(first:100,after:\($p.reviewThreads.pageInfo.endCursor | tojson)){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}"
+          else empty end),
+         (if $cm.statusCheckRollup.contexts.pageInfo.hasNextPage == true then
+            "c\($i): node(id:\($cm.id | tojson)){...on Commit{statusCheckRollup{contexts(first:100,after:\($cm.statusCheckRollup.contexts.pageInfo.endCursor | tojson)){pageInfo{hasNextPage endCursor} nodes{\($ctx)}}}}}"
+          else empty end)]
+      | range(0; length; 50) as $k | "query{" + (.[$k:$k + 50] | join(" ")) + "}"' "$f" >"$TMP/more.queries"
+    [[ -s $TMP/more.queries ]] || return 0
+    rm -f "$TMP"/more.*.json
+    i=0
+    while IFS= read -r line; do
+      i=$((i + 1))
+      gql "$TMP/more.$i.json" 0 -f query="$(jq -r . <<<"$line")"
+    done <"$TMP/more.queries"
+    jq -s 'map(.data) | add' "$TMP"/more.*.json >"$TMP/more.answer"
+    jq --slurpfile a "$TMP/more.answer" '$a[0] as $r
+      | reduce range(0; length) as $i (.;
+          ($r["t\($i)"].reviewThreads) as $t | ($r["c\($i)"].statusCheckRollup.contexts) as $c
+          | (if $t then .[$i].reviewThreads.nodes += $t.nodes | .[$i].reviewThreads.pageInfo = $t.pageInfo else . end)
+          | (if $c then .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.nodes += $c.nodes
+                      | .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo = $c.pageInfo else . end))' \
+      "$f" >"$f.new"
+    mv "$f.new" "$f"
+  done
+}
+
+QUERY="query(\$o:String!,\$n:String!,\$p:Int!,\$c:String){repository(owner:\$o,name:\$n){pullRequest(number:\$p){
+number url title state isDraft createdAt updatedAt mergedAt closedAt headRefName headRefOid baseRefName
+mergeable mergeStateStatus reviewDecision author{login}
 ready: timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{...on ReadyForReviewEvent{createdAt}}}
 forced: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:1){nodes{...on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}
-commits(last:1){nodes{commit{oid committedDate statusCheckRollup{contexts(first:60){nodes{__typename
-...on CheckRun{name status conclusion} ...on StatusContext{context state}}}}}}}
+commits(last:1){nodes{commit{id oid committedDate statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor}
+nodes{$CTX_FIELDS}}}}}}
 reviews(last:20){nodes{author{login} submittedAt commit{oid}}}
 reviewThreads(last:50){nodes{isResolved isOutdated comments(first:6){nodes{author{login} path line originalLine body originalCommit{oid}}}}}
-comments(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{author{login} createdAt url body}}}}}'
+comments(first:100,after:\$c){pageInfo{hasNextPage endCursor} nodes{author{login} createdAt url body}}}}}"
 
 # Raw {pr, comments} -> $TMP/raw.json. Bodies stay in files: SAR comments run to tens
 # of KB, past the per-argument limit if passed through --argjson.
@@ -154,17 +246,22 @@ fetch() {
     i=$((i + 1))
     args=(-f query="$QUERY" -f o="$OWNER" -f n="$NAME" -F p="$PR")
     [[ -n $cursor ]] && args+=(-f c="$cursor")
-    gh api graphql "${args[@]}" >"$TMP/page.$(printf %03d $i).json" || die "GitHub GraphQL query failed for $REPO#$PR"
+    gql "$TMP/page.$(printf %03d $i).json" 0 "${args[@]}"
     [[ $(jq -r '.data.repository.pullRequest.comments.pageInfo.hasNextPage' "$TMP/page.$(printf %03d $i).json") == true ]] || break
     cursor=$(jq -r '.data.repository.pullRequest.comments.pageInfo.endCursor' "$TMP/page.$(printf %03d $i).json")
   done
   jq -s '{pr: .[0].data.repository.pullRequest, comments: [.[].data.repository.pullRequest.comments.nodes[]?]}' \
     "$TMP"/page.*.json >"$TMP/raw.json"
   [[ $(jq -r '.pr == null' "$TMP/raw.json") == false ]] || die "no PR #$PR in $REPO"
+  # the rest of HEAD's checks, past the first 100
+  jq '[.pr]' "$TMP/raw.json" >"$TMP/pr.json"
+  follow_up "$TMP/pr.json"
+  jq --slurpfile p "$TMP/pr.json" '.pr = $p[0][0]' "$TMP/raw.json" >"$TMP/raw.new"
+  mv "$TMP/raw.new" "$TMP/raw.json"
 }
 
 # Raw -> normalized state + verdict (the --json payload).
-JQ_NORM=$(cat <<'JQ'
+IFS= read -r -d '' JQ_NORM <<'JQ' || true
 def strip: sub("^\\s+"; "") | sub("\\s+$"; "");
 def needs($x): $need | any(. == $x);
 def failed: . as $s | ["FAILURE","ERROR","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","STALE"] | any(. == $s);
@@ -259,12 +356,17 @@ def same($a; $b): $a != null and $b != null and (($a | startswith($b)) or ($b | 
    | {name: (.name // .context),
       state: (if .__typename == "CheckRun" then (if .status == "COMPLETED" then .conclusion else "PENDING" end) else .state end)}
    | select(.name | test("archit"; "i") | not)] as $checks
-| {total: ($checks | length),
+# complete: every page of checks was read (not after 1,100 of them; then CI is never done)
+| ($hc.statusCheckRollup.contexts.pageInfo.hasNextPage != true) as $ci_all
+| {total: ($checks | length), complete: $ci_all,
    failing: [$checks[] | select(.state | failed) | .name],
    pending: [$checks[] | select(.state == "PENDING" or .state == "EXPECTED" or .state == null) | .name]} as $ci0
-| ($ci0 + {done: (($ci0.pending | length) == 0 and ($ci0.total > 0 or (now - ($head_at | fromdateiso8601)) > 90))}) as $ci_o
+| ($ci0 + {done: ($ci_all and ($ci0.pending | length) == 0 and ($ci0.total > 0 or (now - ($head_at | fromdateiso8601)) > 90))}) as $ci_o
 
-| {repo: $repo, number: $p.number, url: $p.url, state: $p.state, draft: $p.isDraft, branch: $p.headRefName,
+| {repo: $repo, number: $p.number, url: $p.url, title: $p.title, author: $p.author.login,
+   state: $p.state, draft: $p.isDraft, branch: $p.headRefName, base: $p.baseRefName,
+   updated_at: $p.updatedAt, merged_at: $p.mergedAt, closed_at: $p.closedAt,
+   mergeable: $p.mergeable, merge_state: $p.mergeStateStatus, review_decision: $p.reviewDecision,
    head: $head, head_at: $head_at, opened_at: $auto_at, pushed_after_open: $pushed_after_open, need: $need,
    codex: ($c0 + {on_head: $c_on_head, done: ($c_on_head and $c0.status == "completed"), trigger: $trig,
                   requested_since_head: ($c_req_at != null), failed_at: $c_fail_at,
@@ -302,12 +404,32 @@ def same($a; $b): $a != null and $b != null and (($a | startswith($b)) or ($b | 
                    (if needs("sar") then "sar " + (if $o.sar.fresh then "done" elif $o.sar.present then "stale" else "none yet" end) else empty end),
                    (if needs("ci") then "ci " + (if $o.ci.done then "done" else "\($o.ci.pending | length) pending" end) else empty end)] | join(" · "))}
 JQ
-)
 
-JQ_TEXT=$(cat <<'JQ'
+# Words for one PR's state, shared by status and list. Input: a normalized PR (the --json shape).
+IFS= read -r -d '' JQ_DEFS <<'JQ' || true
 def hm: if . == null then "?" else .[11:16] + "Z" end;
 def s7: if . == null then "?" else .[0:7] end;
-"PR #\(.number) · \(.repo) · \(.branch) · HEAD \(.head | s7) · \(.state)\(if .draft then " (draft)" else "" end)",
+def stamp: if . == null then "?" else .[0:10] + " " + .[11:16] + "Z" end;
+def clip($n): if . == null then "" elif length > $n then .[0:$n - 1] + "…" else . end;
+def names($k): if length > $k then (.[0:$k] | join(", ")) + " +\(length - $k) more" else join(", ") end;
+def pad($w): if length < $w then . + (" " * ($w - length)) else . end;
+def state_word: if .state == "OPEN" then (if .draft then "draft" else "open" end) else (.state // "?" | ascii_downcase) end;
+# GitHub says UNKNOWN while it computes mergeability; on merged or closed PRs it means nothing
+def merge_word:
+  if .state != "OPEN" then null
+  elif .mergeable == "CONFLICTING" then "conflicts"
+  elif .mergeable != "MERGEABLE" then "mergeable unknown"
+  elif .merge_state == "CLEAN" or .merge_state == "HAS_HOOKS" then "can merge"
+  elif .merge_state == null or .merge_state == "UNKNOWN" or .merge_state == "DRAFT" then "no conflicts"
+  else "no conflicts, \(.merge_state | ascii_downcase)" end;
+def review_word: {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested", "REVIEW_REQUIRED": "needs review"}[.review_decision // ""] // "no review rule";
+def ago: if . == null then "?" else ([now - fromdateiso8601, 0] | max) as $s
+  | if $s < 3600 then "\($s / 60 | floor)m ago" elif $s < 172800 then "\($s / 3600 | floor)h ago" else "\($s / 86400 | floor)d ago" end end;
+JQ
+
+IFS= read -r -d '' JQ_TEXT <<'JQ' || true
+"PR #\(.number) · \(.title | clip(60)) · \(.repo) · \(if .state == "OPEN" then "OPEN\(if .draft then " (draft)" else "" end)"
+   else "\(.state) \(.merged_at // .closed_at | stamp)" end) · HEAD \(.head | s7) · \(.branch) → \(.base // "?")\(merge_word | if . then " · \(.)" else "" end) · \(review_word)",
 (.codex as $c
  | ([$c.findings[] | select(.open) | .url // empty] | last) as $in   # findings posted as a plain comment
  | if $c.status == "none" then "codex  · no Codex activity on this PR"
@@ -326,15 +448,15 @@ def s7: if . == null then "?" else .[0:7] end;
  | if ($s.present | not) then "sar    · no Architecture Review on this PR"
    else "sar    \({"ok": "✓", "advisory": "⚠", "block": "✗"}[$s.class] // "?") \($s.title | sub("^.*Architecture Review\\s*-\\s*"; "")) · severity \($s.severity.n // "?")/\($s.severity.m // "?") · blockers \(if $s.blockers == null then "?" else $s.blockers end) · \($s.at | hm)\(if $s.fresh then "" else " · STALE (before HEAD)" end)" end),
 (.ci as $ci
+ | (if $ci.complete == false then " · only the first \($ci.total) checks read" else "" end) as $part
  | if $ci.total == 0 then "ci     · no checks"
-   elif ($ci.failing | length) > 0 then "ci     ✗ failing: \($ci.failing | join(", "))\(if ($ci.pending | length) > 0 then " · \($ci.pending | length) pending" else "" end)"
-   elif ($ci.pending | length) > 0 then "ci     … \($ci.pending | length)/\($ci.total) pending"
-   else "ci     ✓ \($ci.total) passed" end),
+   elif ($ci.failing | length) > 0 then "ci     ✗ failing: \($ci.failing | join(", "))\(if ($ci.pending | length) > 0 then " · \($ci.pending | length) pending" else "" end)\($part)"
+   elif ($ci.pending | length) > 0 then "ci     … \($ci.pending | length)/\($ci.total) pending\($part)"
+   else "ci     ✓ \($ci.total) passed\($part)" end),
 "verdict \(.verdict)\(if (.waiting | length) > 0 then " — waiting on: \(.waiting | join(", "))"
                       elif (.blocking | length) > 0 then " — \(.blocking | join("; "))"
                       elif (.fixes | length) > 0 then " — \(.fixes | join("; "))" else "" end)"
 JQ
-)
 
 normalize() {
   NEED_JSON=$(jq -cn --arg n "$NEED" '$n | split(",") | map(select(length > 0))')
@@ -349,12 +471,14 @@ render() {
     if ((FULL)); then jq . "$TMP/norm.json"; else jq 'del(.sar.body, .codex.findings[]?.body)' "$TMP/norm.json"; fi
     return
   fi
-  jq -r "$JQ_TEXT" "$TMP/norm.json"
+  jq -r "$JQ_DEFS $JQ_TEXT" "$TMP/norm.json"
   if ((FULL)); then
     jq -r '(.codex.findings[]? | "\n── codex \(.sev) \(.path // "?"):\(.line // "?") ──\n\(.body)"),
            (if .sar.present then "\n── Architecture Review \(.sar.at) \(.sar.url) ──\n\(.sar.body)" else empty end)' "$TMP/norm.json"
   fi
   [[ $(field .draft) == true ]] && hint "draft PR: Codex and the SAR run when it is marked ready for review"
+  [[ $(field '.state == "OPEN" and .mergeable == "UNKNOWN"') == true ]] &&
+    hint "GitHub is still working out whether it can merge; ask again in a few seconds"
   [[ $(field '(.trigger_candidates | map(.bot) | index("codex") != null) and .pushed_after_open') == true ]] &&
     hint "HEAD was pushed after the PR opened; Codex won't re-review it unprompted: $ME wait $PR -R $REPO --trigger"
   [[ $(field '.sar.present and (.sar.fresh | not) and (.sar.requested_since_head | not)') == true ]] &&
@@ -365,21 +489,206 @@ render() {
 
 exit_for() { case $1 in CLEAN) exit 0 ;; PENDING) exit 2 ;; *) exit 1 ;; esac; }
 
+# ---- list: the state of many PRs, one line each
+LIST_BATCH=50   # PRs per GraphQL call, for named PRs and for search pages
+PR_FRAGMENT="fragment PR on PullRequest{id number url title state isDraft createdAt updatedAt mergedAt closedAt
+headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision author{login} repository{nameWithOwner}
+commits(last:1){nodes{commit{id oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{$CTX_FIELDS}}}}}}
+reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isResolved}}}"
+
+# A raw PR node (all pages read) -> one --json row
+IFS= read -r -d '' JQ_ROW <<'JQ' || true
+def cstate: if .__typename == "CheckRun" then (if .status == "COMPLETED" then .conclusion else "PENDING" end) else .state end;
+def passed: . as $s | ["SUCCESS", "NEUTRAL", "SKIPPED"] | any(. == $s);
+def failed: . as $s | ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"] | any(. == $s);
+# Each workflow run of a check stays in the rollup. Like gh pr checks, keep the latest run per
+# check name, workflow and event, so an old failure that a later run replaced does not count.
+def row:
+  (.commits.nodes[0].commit.statusCheckRollup.contexts // {}) as $cx
+  | ([($cx.nodes // [])[]
+      | {name: (.name // .context), state: cstate, at: (.startedAt // .createdAt // ""),
+         key: (if .__typename == "CheckRun" then [.name, .checkSuite.workflowRun.workflow.name, .checkSuite.workflowRun.event]
+               else ["status", .context] end)}]
+     | group_by(.key) | map(max_by(.at))) as $checks
+  | {repo: .repository.nameWithOwner, number, url, title, author: .author.login,
+     state, draft: .isDraft, head: .headRefOid, branch: .headRefName, base: .baseRefName,
+     created_at: .createdAt, updated_at: .updatedAt, merged_at: .mergedAt, closed_at: .closedAt,
+     mergeable, merge_state: .mergeStateStatus, review_decision: .reviewDecision,
+     checks: {total: ($checks | length), passed: ([$checks[] | select(.state | passed)] | length),
+              failing: [$checks[] | select(.state | failed) | .name],
+              pending: [$checks[] | select((.state | passed | not) and (.state | failed | not)) | .name],
+              complete: ($cx.pageInfo.hasNextPage != true)},
+     threads: {total: .reviewThreads.totalCount,
+               unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length),
+               complete: (.reviewThreads.pageInfo.hasNextPage != true)}};
+JQ
+
+IFS= read -r -d '' JQ_LIST_TEXT <<'JQ' || true
+def count($n; $one; $many): if $n > 0 then "\($n) \(if $n == 1 then $one else $many end)" else empty end;
+def checks_word: .checks as $c
+  | (if $c.complete then "" else " (first \($c.total) read)" end) as $part
+  | if $c.total == 0 then "no checks"
+    elif ($c.failing | length) > 0 then "✗ \($c.failing | unique | names(2))\(if ($c.pending | length) > 0 then " · \($c.pending | length) pending" else "" end)\($part)"
+    elif ($c.pending | length) > 0 then "… \($c.pending | length)/\($c.total) pending\($part)"
+    else "✓ \($c.total) passed\($part)" end;
+def threads_word: "\(.threads.unresolved)\(if .threads.complete then "" else "+" end) unresolved";
+([.prs[] | ["\(.repo)#\(.number)", state_word, (.head | s7), checks_word, threads_word, review_word,
+            (merge_word // "-"), (.updated_at | ago), (.title | clip(50))]]) as $rows
+| ([range(0; 8) as $i | [$rows[][$i] | length] | max // 0]) as $w
+| ($rows[] | [range(0; 8) as $i | .[$i] | pad($w[$i])] + [.[8]] | join("  ")),
+  (.missing[] | "\("\(.repo)#\(.number)" | pad($w[0]))  not found: \(.why)"),
+  (.totals as $t
+   | [count($t.prs; "PR"; "PRs") // "0 PRs",
+      ([count($t.open; "open"; "open"), count($t.draft; "draft"; "drafts"), count($t.merged; "merged"; "merged"),
+        count($t.closed; "closed"; "closed")] | select(length > 0) | join(", ")),
+      ([count($t.checks_passed; "passing"; "passing"), count($t.checks_failing; "failing"; "failing"),
+        count($t.checks_pending; "pending"; "pending"), count($t.no_checks; "without checks"; "without checks")]
+       | select(length > 0) | "checks: " + join(", ")),
+      ([count($t.conflicts; "conflicting"; "conflicting"), count($t.mergeable_unknown; "mergeable unknown"; "mergeable unknown")]
+       | select(length > 0) | join(", ")),
+      count($t.unresolved_threads; "unresolved thread"; "unresolved threads"),
+      count($t.missing; "not found"; "not found"),
+      (.listing | select(. != null) | if .matched > .shown then "showing \(.shown) of \(.matched) matched, raise --limit"
+                                      elif .matched == 0 then "searched: \(.queries | join(" ; "))" else empty end)]
+   | join(" · "))
+JQ
+
+current_repo() {
+  gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null </dev/null || die "not in a GitHub repo; pass -R owner/repo or PR URLs"
+}
+
+list_main() {
+  local numrepo="" re r q cursor got n want k=0 b=0 query batch args
+  case $STATE in '' | open | closed | merged | all) ;; *) die "--state takes open, closed, merged or all" ;; esac
+  LIMIT=${LIMIT:-50}
+  case $LIMIT in *[!0-9]* | '') die "--limit takes a whole number" ;; esac
+  ((LIMIT >= 1 && LIMIT <= 1000)) || die "--limit takes 1 to 1000 (GitHub search stops at 1000)"
+  re='^@?[A-Za-z0-9][A-Za-z0-9/_.-]*(\[bot\])?$'
+  [[ -z $AUTHOR || $AUTHOR =~ $re ]] || die "not a GitHub login: $AUTHOR"
+  re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  while IFS= read -r r; do
+    [[ -z $r || $r =~ $re ]] || die "not owner/repo: $r"
+  done <<<"$LREPOS"
+  while IFS=' ' read -r r _; do
+    [[ -z $r || $r =~ $re ]] || die "not owner/repo: $r"
+  done <<<"$LURLS"
+
+  if ((NNUMS > 0)); then   # the one -R names the numbers' repo; nothing is listed
+    ((NREPOS <= 1)) || die "PR numbers all belong to the one -R repo; name PRs in other repos by URL"
+    if ((NREPOS == 1)); then numrepo=${LREPOS%$'\n'}; else numrepo=$(current_repo); fi
+    LREPOS=""
+  elif ((NREPOS == 0 && NURLS == 0)); then
+    LREPOS="$(current_repo)"$'\n'
+  fi
+  [[ -n $LREPOS ]] || ((FILTERED == 0)) || die "--author, --mine, --state and --limit shape a -R listing; PRs you name are always shown"
+
+  # PRs named by number or URL, in the order given, each once: one call per 50
+  jq -n --arg nums "$LNUMS" --arg repo "$numrepo" --arg urls "$LURLS" '
+    [($nums | split("\n")[] | select(. != "") | {repo: $repo, number: tonumber}),
+     ($urls | split("\n")[] | select(. != "") | split(" ") | {repo: .[0], number: (.[1] | tonumber)})]
+    | reduce .[] as $x ([]; if any(.[]; (.repo | ascii_downcase) == ($x.repo | ascii_downcase) and .number == $x.number)
+                            then . else . + [$x] end)' >"$TMP/targets.json"
+  : >"$TMP/named.jsonl"
+  jq -c "range(0; length; $LIST_BATCH) as \$i | .[\$i:\$i + $LIST_BATCH]" "$TMP/targets.json" >"$TMP/batches.jsonl"
+  while IFS= read -r batch; do
+    b=$((b + 1))
+    query=$(jq -r --arg frag "$PR_FRAGMENT" '"query{" + (to_entries | map("p\(.key): repository(owner:\(.value.repo | split("/")[0] | tojson),name:\(.value.repo | split("/")[1] | tojson)){pullRequest(number:\(.value.number)){...PR}}") | join(" ")) + "} " + $frag' <<<"$batch")
+    gql "$TMP/named.$b.json" 1 -f query="$query"
+    jq -c --argjson t "$batch" '. as $a | $t | to_entries[] | ($a.data["p\(.key)"]) as $r
+      | if $r.pullRequest then {pr: $r.pullRequest}
+        else {missing: (.value + {why: (if $r == null then "no such repository, or no access to it" else "no such pull request" end)})} end' \
+      "$TMP/named.$b.json" >>"$TMP/named.jsonl"
+  done <"$TMP/batches.jsonl"
+
+  # -R listings: GitHub search, newest update first, up to LIMIT; up to 20 repos per search
+  jq -rn --arg repos "$LREPOS" --arg state "${STATE:-open}" --arg author "$AUTHOR" '
+    ([$repos | split("\n")[] | select(. != "")] | unique_by(ascii_downcase) | map("repo:" + .)) as $r
+    | (["is:pr"] + {"open": ["is:open"], "closed": ["is:closed"], "merged": ["is:merged"], "all": []}[$state]
+       + (if $author != "" then ["author:" + $author] else [] end) + ["sort:updated-desc"] | join(" ")) as $f
+    | range(0; $r | length; 20) as $i | ($r[$i:$i + 20] | join(" ")) + " " + $f' >"$TMP/searches.txt"
+  query="query(\$q:String!,\$n:Int!,\$c:String){search(query:\$q,type:ISSUE,first:\$n,after:\$c){issueCount pageInfo{hasNextPage endCursor} nodes{...PR}}} $PR_FRAGMENT"
+  : >"$TMP/matched.txt"
+  while IFS= read -r q; do
+    cursor="" got=0
+    while :; do
+      want=$((LIMIT - got))
+      ((want <= LIST_BATCH)) || want=$LIST_BATCH
+      k=$((k + 1))
+      args=(-f query="$query" -f q="$q" -F n="$want")
+      [[ -z $cursor ]] || args+=(-f c="$cursor")
+      gql "$TMP/search.$k.json" 0 "${args[@]}"
+      [[ -n $cursor ]] || jq '.data.search.issueCount' "$TMP/search.$k.json" >>"$TMP/matched.txt"
+      n=$(jq '.data.search.nodes | length' "$TMP/search.$k.json")
+      got=$((got + n))
+      ((n > 0 && got < LIMIT)) && [[ $(jq -r '.data.search.pageInfo.hasNextPage' "$TMP/search.$k.json") == true ]] || break
+      cursor=$(jq -r '.data.search.pageInfo.endCursor' "$TMP/search.$k.json")
+    done
+  done <"$TMP/searches.txt"
+
+  # named first, then the listing; a PR in both is shown once, where it was named
+  echo '[]' >"$TMP/listed.json"
+  if ((k > 0)); then
+    jq -s --argjson limit "$LIMIT" '[.[].data.search.nodes[] | select(.id != null)] | sort_by(.updatedAt) | reverse | .[0:$limit]' \
+      "$TMP"/search.*.json >"$TMP/listed.json"
+  fi
+  { jq -c '.pr // empty' "$TMP/named.jsonl"; jq -c '.[]' "$TMP/listed.json"; } |
+    jq -s 'reduce .[] as $p ([]; if any(.[]; .url == $p.url) then . else . + [$p] end)' >"$TMP/nodes.json"
+  follow_up "$TMP/nodes.json"
+
+  jq -n --slurpfile nodes "$TMP/nodes.json" --slurpfile named "$TMP/named.jsonl" --slurpfile matched "$TMP/matched.txt" \
+    --slurpfile listed "$TMP/listed.json" --rawfile queries "$TMP/searches.txt" --argjson calls "$GQL_CALLS" "$JQ_DEFS $JQ_ROW"'
+    def n(f): map(select(f)) | length;
+    ($nodes[0] | map(row)) as $prs
+    | [$named[] | .missing // empty] as $missing
+    | ($queries | split("\n") | map(select(. != ""))) as $qs
+    | {prs: $prs, missing: $missing, graphql_calls: $calls,
+       listing: (if ($qs | length) > 0 then {queries: $qs, matched: ($matched | add // 0), shown: ($listed[0] | length)} else null end),
+       totals: {prs: ($prs | length), open: ($prs | n(.state == "OPEN" and (.draft | not))), draft: ($prs | n(.state == "OPEN" and .draft)),
+                merged: ($prs | n(.state == "MERGED")), closed: ($prs | n(.state == "CLOSED")),
+                checks_passed: ($prs | n(.checks.total > 0 and (.checks.failing | length) == 0 and (.checks.pending | length) == 0)),
+                checks_failing: ($prs | n((.checks.failing | length) > 0)),
+                checks_pending: ($prs | n((.checks.failing | length) == 0 and (.checks.pending | length) > 0)),
+                no_checks: ($prs | n(.checks.total == 0)),
+                conflicts: ($prs | n(.state == "OPEN" and .mergeable == "CONFLICTING")),
+                mergeable_unknown: ($prs | n(.state == "OPEN" and .mergeable != "MERGEABLE" and .mergeable != "CONFLICTING")),
+                unresolved_threads: ($prs | map(.threads.unresolved) | add // 0), missing: ($missing | length)}}' >"$TMP/list.json"
+  if ((JSON)); then jq . "$TMP/list.json"; else jq -r "$JQ_DEFS $JQ_LIST_TEXT" "$TMP/list.json"; fi
+  [[ $(jq '.missing | length' "$TMP/list.json") == 0 ]] || exit 1
+  exit 0
+}
+
+if [[ $CMD == list ]]; then list_main; fi
+
+AUTO_REPO=0
+if [[ -z $REPO ]]; then
+  REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) || die "not in a GitHub repo; pass -R owner/repo"
+  AUTO_REPO=1
+fi
+if [[ -z $PR ]]; then
+  PR=$(gh pr view --json number -q .number 2>/dev/null) || die "no PR for the current branch; pass a PR number"
+fi
+OWNER=${REPO%%/*} NAME=${REPO#*/}
+
+# --need by default: codex, plus sar when the repo has an architecture-review workflow. A rate limit
+# here is an error: read as "no such workflow", it would quietly drop the SAR from the gate.
+default_need() {
+  local wf rc=0
+  wf=$(gh api "repos/$REPO/actions/workflows?per_page=100" --jq '.workflows[].path' 2>"$TMP/wf.err") || rc=$?
+  if ((rc)) && grep -qiE 'rate limit|too quickly' "$TMP/wf.err"; then
+    die "GitHub read failed: $(tr '\n' ' ' <"$TMP/wf.err" | cut -c1-300) (rate limited: see gh api rate_limit for the reset time)"
+  fi
+  NEED=codex
+  if grep -qi archit <<<"$wf"; then NEED+=,sar; fi
+}
+
 if [[ $CMD == status ]]; then
-  [[ -n $NEED ]] || {
-    NEED=codex
-    gh api "repos/$REPO/actions/workflows" --jq '.workflows[].path' 2>/dev/null | grep -qi archit && NEED+=,sar
-    NEED+=,ci
-  }
+  [[ -n $NEED ]] || { default_need; NEED+=,ci; }
   fetch; normalize; render
   exit 0
 fi
 
 # ---- wait
-[[ -n $NEED ]] || {
-  NEED=codex
-  gh api "repos/$REPO/actions/workflows" --jq '.workflows[].path' 2>/dev/null | grep -qi archit && NEED+=,sar
-}
+[[ -n $NEED ]] || default_need
 start=$(date +%s) seen_head="" seen_at=$start last_line="" triggered=" "
 while :; do
   fetch; normalize

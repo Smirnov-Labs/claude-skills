@@ -75,6 +75,7 @@ skillsync must run on bash 3.2. Under cron's minimal `PATH` on macOS, `env bash`
 
 - **Codex calls** (`codex-plan-review`, `detect-overengineering`). The prompt goes in on stdin, built with `cat`, so a long plan is not typed out again. `-o` writes the reply. The log is kept, never sent to `/dev/null`. The model pin and the table of tested models are in the Model section of `codex-plan-review`, and `detect-overengineering` uses the same pin. If Codex rejects the pin, the skill runs once more without `-m`.
 - **PR bots** (`watching-pr-bot-reviews`, `pr-fix`). Run `prbots wait <PR>` in the background. Never write a polling loop.
+- **PR state** (`watching-pr-bot-reviews`). `prbots <PR>` starts with a line of the PR's state, and `prbots list` gives one line per PR for many PRs. Skills read state through them, not through `gh pr view --json` or `gh pr checks`. One GraphQL call reads up to 50 PRs. A failed read, a rate limit included, exits non-zero and never reads as "no checks".
 
 ## Review gate
 

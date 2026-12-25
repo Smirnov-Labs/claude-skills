@@ -1,6 +1,6 @@
 ---
 name: watching-pr-bot-reviews
-description: "Use when waiting for or reading a GitHub PR's bots (Codex, the Architecture Review or SAR, CI) with prbots: after a push, before merging, when asked \"what did the bots say\", or before writing a sleep loop around `gh api` or `gh pr view`."
+description: "Use when waiting for or reading a GitHub PR's bots (Codex, the Architecture Review or SAR, CI) with prbots: after a push, before merging, when asked \"what did the bots say\", or before writing a sleep loop around `gh api` or `gh pr view`. Also use when you need the state of one or many PRs (open, draft, merged, head commit, checks, can it merge, review decision, unresolved threads) before running `gh pr view --json` or `gh pr checks`."
 ---
 
 # Watching PR bot reviews
@@ -17,6 +17,9 @@ it (otherwise call `<this skill's base directory>/bin/prbots` by its full path, 
 | Just opened the PR | `prbots wait <PR>` | Bash `run_in_background: true` |
 | Just pushed to an open PR | `prbots wait <PR> --trigger` | Bash `run_in_background: true` |
 | "What did the bots say?" / before merging | `prbots <PR>` | foreground, ~6-line digest |
+| Is it open, merged, can it merge, what do the checks say? | `prbots <PR>` (the first line) | foreground |
+| Several PRs, in one repo or many | `prbots list <PR> <PR> -R owner/repo`, or PR URLs | foreground, one line each |
+| All open PRs in a repo, or only yours | `prbots list -R owner/repo [--mine]` | foreground |
 
 `<PR>` = number or PR URL (default: the current branch's PR); add `-R owner/repo` when cwd
 isn't the repo. After starting a background `wait`, **do not poll it** — no sleep, no tailing
@@ -24,6 +27,22 @@ its output, no re-checking with `gh`. You are notified when it exits; its output
 
 This skill reads and waits; it never commits or pushes. To drive a PR to clean (fix → push →
 wait, repeated), the user runs `/pr-fix`.
+
+## A PR's state: prbots, not gh pr view
+
+Do not run `gh pr view --json state,mergeable,…` or `gh pr checks` to get a PR's state, and do
+not parse their JSON by hand. `prbots <PR>` starts with one line that holds the state, and
+`prbots list` gives one line for each of many PRs. Both read GitHub in batched GraphQL calls: 20
+PRs take one call. Add `--json` to get the same facts as data.
+
+Raw `gh` is still right for these jobs:
+
+- the diff: `gh pr diff <PR>`
+- the PR body: `gh pr view <PR> --json body`
+- comments and reviews in full: `gh pr view <PR> --comments`, or `gh api` (prbots shows only the
+  bots' findings)
+- any write: `gh pr comment`, `gh pr edit`, `gh pr ready`, `gh pr review`, `gh pr merge` (to merge, use
+  `prland`)
 
 ## In Orca
 
@@ -65,13 +84,22 @@ at once, and you retry by hand later.
 ## Reading the result
 
 ```
-PR #42 · acme/webapp · fix/session-timeout · HEAD 56d1b7b · OPEN
+PR #42 · Fix session timeout · acme/webapp · OPEN · HEAD 56d1b7b · fix/session-timeout → main · can merge · approved
 codex  ✗ 1 finding(s) @56d1b7b (P2×1) · PR opened
          P2 src/auth/session.ts:51  Expire refresh tokens on logout
 sar    ✓ No issues found · severity 0/4 · blockers false · 01:22Z
 ci     · no checks
 verdict FIX — codex P2 src/auth/session.ts:51
 ```
+
+The first line is the PR's state:
+
+- `OPEN`, `OPEN (draft)`, or `MERGED`/`CLOSED` with the time.
+- Whether it can merge: `can merge`; `no conflicts`, maybe with GitHub's merge state (`blocked`,
+  `behind`, `unstable`); `conflicts`; or `mergeable unknown`. Unknown means GitHub is still
+  working it out, so ask again in a few seconds. Merged and closed PRs show none of these.
+- The review decision: `approved`, `changes requested`, `needs review`, or `no review rule`
+  (the base branch requires no review).
 
 | verdict (wait exit) | meaning | do |
 |---|---|---|
@@ -91,6 +119,39 @@ CLEAN. `--full` adds finding bodies + the full SAR; `--json` emits the machine p
 Codex can also post a review's findings in one plain PR comment, which the digest links. That
 comment has no thread to resolve. It counts until Codex reviews again and finds nothing, so
 after the fix, push and run `wait --trigger`.
+
+## Many PRs: prbots list
+
+```
+$ prbots list 42 43 44 45 -R acme/webapp
+acme/webapp#42  open   56d1b7b  ✓ 3 passed                       2 unresolved  approved           can merge              3h ago   Fix session timeout
+acme/webapp#43  draft  a1b2c3d  ✗ e2e, lint +1 more · 1 pending  0 unresolved  needs review       no conflicts, blocked  2d ago   Add retries with backoff to the upload worker and…
+acme/webapp#44  open   9f8e7d6  … 2/4 pending                    1 unresolved  changes requested  conflicts              20m ago  Bump the HTTP client
+acme/webapp#45  open   0a0b0c0  no checks                        0 unresolved  no review rule     mergeable unknown      5m ago   Drop the legacy login page
+4 PRs · 3 open, 1 draft · checks: 1 passing, 1 failing, 1 pending, 1 without checks · 1 conflicting, 1 mergeable unknown · 3 unresolved threads
+```
+
+Each line starts with the repo and number, the state and the head commit. Then it shows the checks,
+the unresolved review threads and the review decision. It ends with whether the PR can merge, the
+age of the last update and the title. prbots cuts long titles and long lists of failing checks,
+and the line says how many more there are.
+
+- **Name PRs**: numbers, which all belong to the one `-R` repo (default: the current repo), and
+  PR URLs from any repos, in one call: `prbots list https://github.com/acme/webapp/pull/42
+  https://github.com/acme/api/pull/7`.
+- **List a repo**: `-R owner/repo` with no numbers lists its open PRs, newest update first. Give
+  `-R` more than once for several repos. Filters work on these listings only: `--author LOGIN`,
+  `--mine`, `--state open|closed|merged|all` (closed includes merged), `--limit N` (default 50;
+  the totals line says how many matched).
+- **Checks** count the latest run of each check, as `gh pr checks` does, so a failed run that a
+  later run replaced does not count.
+- **Exit**: 0 when prbots read every PR. 1 when a PR you named does not exist: it gets a
+  `not found` line, and prbots prints the rest. 3 for a usage error or a failed read. A rate limit
+  is always exit 3, never "no checks".
+- `--json` gives `{prs, missing, listing, totals, graphql_calls}`. Each PR has `state`, `draft`, `head`,
+  `base`, `merged_at`, `mergeable`, `merge_state`, `review_decision`, `checks{total, passed,
+  failing, pending}` and `threads{total, unresolved}`. `prbots <PR> --json` has the same state
+  fields at the top level.
 
 ## Orchestrating subagents
 
@@ -125,3 +186,9 @@ Don't paste a polling recipe into subagent prompts. On 2026-10-16 one did
 SHA-strict: a clean rebase also reads as "HEAD not reviewed" — re-trigger, or judge it and
 say so. Reads the last 50 review threads. A reply does not clear a finding in a plain Codex
 comment; only a new Codex review does, or a person who merges by hand.
+
+`prbots list` reads every page of checks and review threads, up to 1,100 of each per PR. Past
+that, the line says the count is a minimum (`5+ unresolved`, `(first 1100 read)`). A `-R`
+listing comes from GitHub search. Search can miss a PR opened a few seconds ago, so name that PR
+to read it directly. The digest's `ci` line
+counts every run of a check, also the replaced ones, as it did before `list` came.
