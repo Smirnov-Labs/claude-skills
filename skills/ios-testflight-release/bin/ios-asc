@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""ios-asc: App Store Connect calls for a TestFlight release, with one blocking wait.
+
+usage:
+  ios-asc latest [--version X]
+  ios-asc status --build N [--version X] [--group NAME]
+  ios-asc wait   --build N [--version X] [--interval S] [--timeout S]
+  ios-asc finish --build N [--version X] --group NAME
+                 (--what-to-test TEXT | --what-to-test-file FILE)
+                 [--locale en-US] [--allow-external] [--interval S] [--timeout S]
+
+  latest   the newest uploaded build of the app
+  status   one build: processing state, beta state, group, What to Test. Exit 1 if
+           App Store Connect does not have it
+  wait     block until Apple has processed the build: one call, not a sleep loop
+  finish   check the group, wait, add the build to the group, set What to Test.
+           It refuses an external group, which needs Beta App Review, unless you
+           pass --allow-external. With it, it also submits the build for Beta App
+           Review when Apple says the build needs one
+
+Every command takes these, and reads the same KEY=VALUE file as ios-ship:
+  --config FILE      the file (default: $IOS_SHIP_CONFIG, if set)
+  --key-id ID        ASC_KEY_ID: the App Store Connect API key ID
+  --issuer-id ID     ASC_ISSUER_ID: the key's issuer ID
+  --key-file PATH    ASC_KEY_FILE (default ~/.appstoreconnect/private_keys/AuthKey_<ID>.p8)
+  --app-id ID        IOS_APP_ID: the app's Apple ID in App Store Connect (a number)
+  --bundle-id ID     IOS_BUNDLE_ID: used to look the app up when there is no app ID
+A flag beats the config file, and the config file beats the environment. --group
+falls back to IOS_GROUP. --interval defaults to 30 s. --timeout defaults to 540 s,
+so a foreground call fits a 10-minute tool limit: on exit 5, run it again.
+
+Neither the key nor the signed token is ever printed. It signs with the
+`cryptography` package when Python has it, and in pure Python when it does not.
+
+exit: 0 done, 1 build not found, 2 usage error or refused, 3 API or network error,
+      4 Apple marked the build FAILED or INVALID, 5 still processing at --timeout
+"""
+
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_BASE = "https://api.appstoreconnect.apple.com"
+TOKEN_LIFE = 1200    # Apple accepts at most 20 minutes
+TOKEN_RENEW = 600    # make a new token when the old one is this old
+SETTINGS = {"key_id": "ASC_KEY_ID", "issuer_id": "ASC_ISSUER_ID", "key_file": "ASC_KEY_FILE",
+            "app_id": "IOS_APP_ID", "bundle_id": "IOS_BUNDLE_ID", "group": "IOS_GROUP"}
+WHAT_TO_TEST_MAX = 4000
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class ApiError(Exception):
+    def __init__(self, label, status, detail):
+        super().__init__(f"{label}: HTTP {status} {detail}" if status else f"{label}: {detail}")
+        self.status = status
+
+    @property
+    def transient(self):  # worth another try inside a wait
+        return self.status == 0 or self.status == 429 or self.status >= 500
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# ---------------------------------------------------------------- configuration
+
+def read_config(path):
+    """KEY=VALUE lines, as ios-ship reads them: # comments, optional `export `. A quoted value
+    runs to its closing quote; in an unquoted value, ` #` starts a comment."""
+    values = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("export ") or line.startswith("export\t"):
+                line = line[len("export"):].lstrip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            value = value.strip()
+            if value[:1] in ("'", '"'):
+                end = value.find(value[0], 1)
+                value = value[1:end] if end > 0 else value[1:]
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0]
+            values[name.strip()] = value
+    return values
+
+
+def resolve(args):
+    """Fill args.<setting> from flag, then config file, then environment."""
+    path = args.config or os.environ.get("IOS_SHIP_CONFIG")
+    cfg = {}
+    if path:
+        try:
+            cfg = read_config(os.path.expanduser(path))
+        except OSError as err:
+            raise Fail(2, f"cannot read the config file {path}: {err.strerror}")
+    for attr, key in SETTINGS.items():
+        if attr in vars(args) and getattr(args, attr) is None:
+            setattr(args, attr, cfg.get(key) or os.environ.get(key) or None)
+    if not args.key_id or not args.issuer_id:
+        raise Fail(2, "set ASC_KEY_ID and ASC_ISSUER_ID (flags, --config file or environment)")
+    args.key_file = os.path.expanduser(
+        args.key_file or f"~/.appstoreconnect/private_keys/AuthKey_{args.key_id}.p8")
+
+
+def api_base():
+    base = os.environ.get("ASC_API_BASE", DEFAULT_BASE).rstrip("/")
+    parts = urllib.parse.urlsplit(base)
+    # The token goes to this host, so only https, or plain http to this machine (for tests).
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1")):
+        return base
+    raise Fail(2, f"ASC_API_BASE must be an https URL, not {base}")
+
+
+# ---------------------------------------------------------------- ES256 signing
+
+def es256(key_pem, message):
+    """Sign message with a P-256 key. Returns the raw r||s signature a JWT carries."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    except ImportError:
+        return _es256_pure(_p256_scalar(key_pem), message)
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        raise ValueError("not a P-256 key")
+    r, s = decode_dss_signature(key.sign(message, ec.ECDSA(hashes.SHA256())))
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+# NIST P-256. The pure-Python path is for machines without `cryptography`, such as
+# a stock macOS python3. It is not constant-time, which is fine for signing a
+# short-lived token on your own machine. Nonces follow RFC 6979, so no RNG is needed.
+_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_A = _P - 3
+_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+      0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+_P256_OID = bytes([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])   # DER of 1.2.840.10045.3.1.7
+
+
+def _add(p, q):
+    if p is None:
+        return q
+    if q is None:
+        return p
+    (x1, y1), (x2, y2) = p, q
+    if x1 == x2 and (y1 + y2) % _P == 0:
+        return None
+    if p == q:
+        lam = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
+    x3 = (lam * lam - x1 - x2) % _P
+    return x3, (lam * (x1 - x3) - y1) % _P
+
+
+def _mul(k, point):
+    acc = None
+    while k:
+        if k & 1:
+            acc = _add(acc, point)
+        point = _add(point, point)
+        k >>= 1
+    return acc
+
+
+def _rfc6979_nonce(d, digest):
+    x = d.to_bytes(32, "big")
+    h = (int.from_bytes(digest, "big") % _N).to_bytes(32, "big")
+    v, k = b"\x01" * 32, b"\x00" * 32
+    k = hmac.new(k, v + b"\x00" + x + h, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    k = hmac.new(k, v + b"\x01" + x + h, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k, v, hashlib.sha256).digest()
+        nonce = int.from_bytes(v, "big")
+        if 1 <= nonce < _N:
+            return nonce
+        k = hmac.new(k, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k, v, hashlib.sha256).digest()
+
+
+def _es256_pure(d, message):
+    digest = hashlib.sha256(message).digest()
+    z = int.from_bytes(digest, "big")
+    nonce = _rfc6979_nonce(d, digest)
+    r = _mul(nonce, _G)[0] % _N
+    s = pow(nonce, -1, _N) * (z + r * d) % _N
+    if not r or not s:
+        raise ValueError("signature failed")
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _tlv(buf, i):
+    """The DER element at buf[i]: (tag, content start, content end)."""
+    tag, size = buf[i], buf[i + 1]
+    i += 2
+    if size & 0x80:
+        width = size & 0x7F
+        size = int.from_bytes(buf[i:i + width], "big")
+        i += width
+    if i + size > len(buf):
+        raise ValueError("truncated key")
+    return tag, i, i + size
+
+
+def _children(buf, start, end):
+    out = []
+    while start < end:
+        tag, s, e = _tlv(buf, start)
+        out.append((tag, s, e))
+        start = e
+    return out
+
+
+def _p256_scalar(pem):
+    """The private number d from a PKCS#8 (.p8) or SEC1 PEM P-256 key."""
+    try:
+        lines = pem.decode("ascii").splitlines()
+        der = base64.b64decode("".join(x.strip() for x in lines if x.strip() and not x.startswith("-----")))
+        tag, s, e = _tlv(der, 0)
+        items = _children(der, s, e)
+        if tag != 0x30 or len(items) < 2:
+            raise ValueError("not a private key")
+        if items[1][0] == 0x30:   # PKCS#8: version, algorithm, OCTET STRING holding the SEC1 key
+            if _P256_OID not in der[items[1][1]:items[1][2]] or len(items) < 3 or items[2][0] != 0x04:
+                raise ValueError("not a P-256 key")
+            der = der[items[2][1]:items[2][2]]
+            tag, s, e = _tlv(der, 0)
+            items = _children(der, s, e)
+        # SEC1 ECPrivateKey: version 1, the key as an OCTET STRING, [0] curve, [1] public key
+        if len(items) < 2 or items[1][0] != 0x04:
+            raise ValueError("not an EC private key")
+        for tag, s, e in items[2:]:
+            if tag == 0xA0 and _P256_OID not in der[s:e]:
+                raise ValueError("not a P-256 key")
+        d = int.from_bytes(der[items[1][1]:items[1][2]], "big")
+    except (IndexError, UnicodeDecodeError, binascii.Error) as err:
+        raise ValueError("not a PEM private key") from err
+    if not 1 <= d < _N:
+        raise ValueError("not a P-256 key")
+    return d
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+# ---------------------------------------------------------------- API
+
+class ASC:
+    def __init__(self, args):
+        self.base = api_base()
+        self.key_id, self.issuer, self.key_file = args.key_id, args.issuer_id, args.key_file
+        self._token, self._made = None, 0.0
+
+    def token(self):
+        if self._token and time.time() - self._made < TOKEN_RENEW:
+            return self._token
+        try:
+            with open(self.key_file, "rb") as fh:
+                pem = fh.read()
+        except OSError:
+            raise Fail(2, f"cannot read the API key file {self.key_file} (set ASC_KEY_FILE)")
+        issued = int(time.time())
+        head = {"alg": "ES256", "kid": self.key_id, "typ": "JWT"}
+        body = {"iss": self.issuer, "iat": issued, "exp": issued + TOKEN_LIFE, "aud": "appstoreconnect-v1"}
+        signing_input = b64url(json.dumps(head).encode()) + "." + b64url(json.dumps(body).encode())
+        try:
+            signature = es256(pem, signing_input.encode())
+        except ValueError:
+            raise Fail(2, f"{self.key_file} is not an App Store Connect API key (a P-256 .p8 file)")
+        self._token, self._made = signing_input + "." + b64url(signature), time.time()
+        return self._token
+
+    def call(self, label, method, path, params=None, body=None):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + self.token())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            try:
+                detail = json.dumps([{k: x.get(k) for k in ("code", "title", "detail")}
+                                     for x in json.loads(raw).get("errors", [])])
+            except (ValueError, AttributeError):
+                detail = raw[:300].decode(errors="replace")
+            raise ApiError(label, err.code, detail)
+        except (urllib.error.URLError, OSError) as err:
+            raise ApiError(label, 0, f"network error: {getattr(err, 'reason', err)}")
+
+
+def app_id(api, args):
+    if args.app_id:
+        return args.app_id
+    if not args.bundle_id:
+        raise Fail(2, "set IOS_APP_ID, or IOS_BUNDLE_ID to look the app up")
+    rows = api.call("apps", "GET", "/v1/apps", {"filter[bundleId]": args.bundle_id, "limit": "2"}).get("data", [])
+    if not rows:
+        raise Fail(2, f"App Store Connect has no app with bundle ID {args.bundle_id}")
+    args.app_id = rows[0]["id"]
+    return args.app_id
+
+
+def find_build(api, app, build=None, version=None):
+    params = {"filter[app]": app, "sort": "-uploadedDate", "limit": "1",
+              "include": "buildBetaDetail,preReleaseVersion"}
+    if build:
+        params["filter[version]"] = build
+    if version:
+        params["filter[preReleaseVersion.version]"] = version
+    doc = api.call("builds", "GET", "/v1/builds", params)
+    rows = doc.get("data", [])
+    if not rows:
+        return None
+    row = rows[0]
+    included = {(x["type"], x["id"]): x.get("attributes", {}) for x in doc.get("included", [])}
+    rel = row.get("relationships", {})
+    pre = (rel.get("preReleaseVersion") or {}).get("data") or {}
+    beta = included.get(("buildBetaDetails", ((rel.get("buildBetaDetail") or {}).get("data") or {}).get("id")), {})
+    attrs = row.get("attributes", {})
+    return {
+        "id": row["id"],
+        "version": included.get((pre.get("type"), pre.get("id")), {}).get("version"),
+        "build": attrs.get("version"),
+        "uploaded": attrs.get("uploadedDate"),
+        "processing": attrs.get("processingState"),
+        "expired": attrs.get("expired"),
+        "encryption": attrs.get("usesNonExemptEncryption"),
+        "internal": beta.get("internalBuildState"),
+        "external": beta.get("externalBuildState"),
+    }
+
+
+def label(row=None, build=None, version=None):
+    if row:
+        build, version = row["build"], row["version"]
+    return f"{version} ({build})" if version else f"build {build}"
+
+
+def find_group(api, app, name):
+    doc = api.call("beta groups", "GET", f"/v1/apps/{app}/betaGroups", {"limit": "200"})
+    for group in doc.get("data", []):
+        if group.get("attributes", {}).get("name") == name:
+            return {"id": group["id"], "internal": bool(group["attributes"].get("isInternalGroup"))}
+    names = ", ".join(sorted(g.get("attributes", {}).get("name", "?") for g in doc.get("data", [])))
+    raise Fail(2, f"the app has no beta group named {name!r} (it has: {names or 'none'})")
+
+
+def in_group(api, app, group_id, build_id):
+    # Filter the builds list: GET /v1/builds/{id}/betaGroups answers 403 for team API keys.
+    params = {"filter[app]": app, "filter[betaGroups]": group_id, "filter[id]": build_id, "limit": "1"}
+    return bool(api.call("group builds", "GET", "/v1/builds", params).get("data"))
+
+
+def localization(api, build_id, locale):
+    doc = api.call("What to Test", "GET", f"/v1/builds/{build_id}/betaBuildLocalizations", {"limit": "50"})
+    return next((x for x in doc.get("data", []) if x.get("attributes", {}).get("locale") == locale), None)
+
+
+def print_row(row):
+    print(f"build: {label(row)}")
+    print(f"id: {row['id']}")
+    print(f"uploaded: {row['uploaded']}")
+    print(f"processing: {row['processing']}")
+    print(f"internal testing: {row['internal']}")
+    print(f"external testing: {row['external']}")
+    encryption = {True: "uses non-exempt encryption", False: "no non-exempt encryption",
+                  None: "not declared: TestFlight holds the build until someone answers"}[row["encryption"]]
+    print(f"export compliance: {encryption}")
+    if row["expired"]:
+        print("expired: yes")
+
+
+def wait_valid(api, app, args):
+    deadline = time.monotonic() + args.timeout
+    last = None
+    while True:
+        try:
+            row = find_build(api, app, args.build, args.version)
+            state = row["processing"] if row else "not listed yet"
+        except ApiError as err:
+            if not err.transient:
+                raise
+            row, state = None, f"{err} (trying again)"
+        if state != last:
+            print(f"{now()} {label(row, args.build, args.version)}: {state}", flush=True)
+            last = state
+        if row and state == "VALID":
+            return row
+        if row and state in ("FAILED", "INVALID"):
+            raise Fail(4, f"Apple marked {label(row)} {state}: read the email from App Store Connect")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Fail(5, f"still {state} after {args.timeout:g} s: run the same command again")
+        time.sleep(min(args.interval, left))
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_latest(api, args):
+    row = find_build(api, app_id(api, args), version=args.version)
+    if not row:
+        raise Fail(1, "App Store Connect has no build for this app" + (f" at version {args.version}" if args.version else ""))
+    print_row(row)
+
+
+def cmd_status(api, args):
+    app = app_id(api, args)
+    row = find_build(api, app, args.build, args.version)
+    if not row:
+        raise Fail(1, f"App Store Connect does not have {label(None, args.build, args.version)}")
+    print_row(row)
+    if args.group:
+        group = find_group(api, app, args.group)
+        print(f"in group {args.group}: {'yes' if in_group(api, app, group['id'], row['id']) else 'no'}")
+    loc = localization(api, row["id"], args.locale)
+    print(f"what to test ({args.locale}): {json.dumps(loc['attributes'].get('whatsNew') if loc else None)}")
+
+
+def cmd_wait(api, args):
+    print_row(wait_valid(api, app_id(api, args), args))
+
+
+def cmd_finish(api, args):
+    if args.what_to_test_file:
+        try:
+            with open(args.what_to_test_file, encoding="utf-8") as fh:
+                text = fh.read().strip()
+        except OSError as err:
+            raise Fail(2, f"cannot read {args.what_to_test_file}: {err.strerror}")
+    else:
+        text = (args.what_to_test or "").strip()
+    if not text:
+        raise Fail(2, "What to Test is empty: pass --what-to-test TEXT or --what-to-test-file FILE")
+    if len(text) > WHAT_TO_TEST_MAX:
+        raise Fail(2, f"What to Test has {len(text)} characters; App Store Connect takes at most {WHAT_TO_TEST_MAX}")
+    if not args.group:
+        raise Fail(2, "pass --group NAME (or set IOS_GROUP)")
+    app = app_id(api, args)
+    group = find_group(api, app, args.group)   # before the wait, so a wrong group fails at once
+    if not group["internal"] and not args.allow_external:
+        raise Fail(2, f"{args.group!r} is an external group: its testers see the build only after Beta App "
+                      "Review. Pass --allow-external to do that on purpose")
+    row = wait_valid(api, app, args)
+    if in_group(api, app, group["id"], row["id"]):
+        print(f"already in group {args.group}")
+    else:
+        api.call("add build to group", "POST", f"/v1/betaGroups/{group['id']}/relationships/builds",
+                 body={"data": [{"type": "builds", "id": row["id"]}]})
+        print(f"added {label(row)} to group {args.group}")
+    loc = localization(api, row["id"], args.locale)
+    if loc:
+        api.call("set What to Test", "PATCH", f"/v1/betaBuildLocalizations/{loc['id']}",
+                 body={"data": {"type": "betaBuildLocalizations", "id": loc["id"], "attributes": {"whatsNew": text}}})
+    else:
+        api.call("set What to Test", "POST", "/v1/betaBuildLocalizations",
+                 body={"data": {"type": "betaBuildLocalizations",
+                                "attributes": {"locale": args.locale, "whatsNew": text},
+                                "relationships": {"build": {"data": {"type": "builds", "id": row["id"]}}}}})
+    print(f"set What to Test ({args.locale})")
+    if not group["internal"]:
+        row = find_build(api, app, args.build, args.version) or row
+        if row["external"] == "READY_FOR_BETA_SUBMISSION":
+            api.call("submit for Beta App Review", "POST", "/v1/betaAppReviewSubmissions",
+                     body={"data": {"type": "betaAppReviewSubmissions",
+                                    "relationships": {"build": {"data": {"type": "builds", "id": row["id"]}}}}})
+            print("submitted for Beta App Review")
+    cmd_status(api, args)
+
+
+# ---------------------------------------------------------------- main
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail(2, f"{message} (see ios-asc --help)")
+
+
+def parse(argv):
+    common = argparse.ArgumentParser(add_help=False)
+    for flag in ("--config", "--key-id", "--issuer-id", "--key-file", "--app-id", "--bundle-id"):
+        common.add_argument(flag)
+    pick = argparse.ArgumentParser(add_help=False)
+    pick.add_argument("--build")
+    pick.add_argument("--version")
+    pick.add_argument("--locale", default="en-US")
+    waiting = argparse.ArgumentParser(add_help=False)
+    waiting.add_argument("--interval", type=float, default=30.0)
+    waiting.add_argument("--timeout", type=float, default=540.0)
+
+    parser = Parser(prog="ios-asc", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    sub = parser.add_subparsers(dest="command", parser_class=Parser)
+    sub.add_parser("latest", parents=[common, pick])
+    sub.add_parser("status", parents=[common, pick]).add_argument("--group")
+    sub.add_parser("wait", parents=[common, pick, waiting])
+    finish = sub.add_parser("finish", parents=[common, pick, waiting])
+    finish.add_argument("--group")
+    text = finish.add_mutually_exclusive_group()
+    text.add_argument("--what-to-test")
+    text.add_argument("--what-to-test-file")
+    finish.add_argument("--allow-external", action="store_true")
+    args = parser.parse_args(argv)
+    if args.help or not args.command:
+        print(__doc__.strip())
+        raise SystemExit(0 if args.help else 2)
+    if args.command != "latest" and not args.build:
+        raise Fail(2, f"{args.command} needs --build N")
+    if args.command in ("wait", "finish") and (args.interval <= 0 or args.timeout < 0):
+        raise Fail(2, "--interval must be over 0 and --timeout at least 0")
+    return args
+
+
+def main(argv=None):
+    try:
+        args = parse(sys.argv[1:] if argv is None else argv)
+        resolve(args)
+        api = ASC(args)
+        {"latest": cmd_latest, "status": cmd_status, "wait": cmd_wait, "finish": cmd_finish}[args.command](api, args)
+        return 0
+    except Fail as err:
+        print(f"ios-asc: {err}", file=sys.stderr)
+        return err.code
+    except ApiError as err:
+        print(f"ios-asc: {err}", file=sys.stderr)
+        return 3
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
