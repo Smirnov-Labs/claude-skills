@@ -27,7 +27,7 @@ AGENTS_DIR="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
 GEMINI_DIR="${GEMINI_SKILLS_DIR:-$HOME/.gemini/config/skills}"
 QUIET=
 seen=$'\n'    # link paths placed by this run; any other link into SRC_ROOT is stale
-claimed=$'\n' # real paths of the skill folders this run fills, so none is done twice
+claimed=$'\n' # folders this run filled; an allow-file folder that is one of them is skipped
 
 usage() {
   cat <<'EOF'
@@ -50,6 +50,15 @@ say()  { [ -n "$QUIET" ] || echo "skillsync: $*"; }
 warn() { echo "skillsync: $*" >&2; }
 notice() { [ -n "$QUIET" ] || warn "$@"; }   # conflicts and skips; -q hides them
 excluded() { [ -f "$EXCLUDE" ] && grep -qxF "$1" "$EXCLUDE"; }
+
+# owned LINK: true if LINK points into a source, and not back out of it with ..
+owned() {
+  case $(readlink "$1") in
+    */../*|*/..) return 1 ;;
+    "$SRC_ROOT"/*) return 0 ;;
+  esac
+  return 1
+}
 
 pull() {
   local src
@@ -76,14 +85,13 @@ place() {
     notice "$link is a real file or directory, not replacing it"; return 1
   fi
   if [ -L "$link" ]; then
-    case $(readlink "$link") in
-      "$2") return 0 ;;
-      "$SRC_ROOT"/*) ;;
-      *) if [ "$3" != "$SKILLS_DIR" ]; then
-           notice "$link points at $(readlink "$link"), not replacing it"; return 1
-         fi
-         say "relinking $1 (was $(readlink "$link"))" ;;
-    esac
+    if [ "$(readlink "$link")" = "$2" ]; then return 0; fi
+    if ! owned "$link"; then
+      if [ "$3" != "$SKILLS_DIR" ]; then
+        notice "$link points at $(readlink "$link"), not replacing it"; return 1
+      fi
+      say "relinking $1 (was $(readlink "$link"))"
+    fi
   fi
   ln -sfn "$2" "$link"
 }
@@ -108,8 +116,7 @@ prune() {
   local link
   kept=0
   for link in "$1"/*; do
-    [ -L "$link" ] || continue
-    case $(readlink "$link") in "$SRC_ROOT"/*) ;; *) continue ;; esac
+    if [ ! -L "$link" ] || ! owned "$link"; then continue; fi
     case $seen in
       *$'\n'"$link"$'\n'*) kept=$((kept + 1)) ;;
       *) rm -f "$link"; say "removed stale ${link##*/}${2:+ from $2}" ;;
@@ -145,21 +152,29 @@ allowed() {
   done < "$1"
 }
 
+# claimed_dir DIR: true if DIR is the same folder as one this run already filled
+claimed_dir() {
+  local d
+  while IFS= read -r d; do
+    if [ -n "$d" ] && [ "$1" -ef "$d" ]; then return 0; fi
+  done <<< "$claimed"
+  return 1
+}
+
 # sync_allowed FILE DIR...: link the skills that FILE names into each DIR, and
 # prune the skillsync links there that FILE no longer names. Without FILE,
 # the DIRs are left alone.
 sync_allowed() {
-  local file=$1 skills skill dir real
+  local file=$1 skills skill dir
   shift
   [ -f "$file" ] || return 0
   skills=$(allowed "$file")
   for dir in "$@"; do
     mkdir -p "$dir" || continue
-    real=$(CDPATH='' cd -- "$dir" && pwd -P) || continue
-    case $claimed in *$'\n'"$real"$'\n'*)
-      notice "$dir is the same folder as another one skillsync fills, skipping it"; continue ;;
-    esac
-    claimed="$claimed$real"$'\n'
+    if claimed_dir "$dir"; then
+      notice "$dir is the same folder as another one skillsync fills, skipping it"; continue
+    fi
+    claimed="$claimed$dir"$'\n'
     while IFS= read -r skill; do
       if [ -n "$skill" ]; then place "${skill##*/}" "$skill" "$dir" || true; fi
     done <<< "$skills"
@@ -190,7 +205,7 @@ relink() {
   else
     say "$n_skill skills, $n_bin commands from $n_src sources"
   fi
-  claimed="$claimed$(CDPATH='' cd -- "$SKILLS_DIR" && pwd -P)"$'\n'
+  claimed="$claimed$SKILLS_DIR"$'\n'"$BIN_DIR"$'\n'
   sync_allowed "$CONFIG_DIR/codex.allow" "$CODEX_DIR"
   sync_allowed "$CONFIG_DIR/agents.allow" "$AGENTS_DIR" "$GEMINI_DIR"
 }

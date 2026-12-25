@@ -48,7 +48,7 @@ So a skill in `agents.allow` reaches Codex too. `codex.allow` is for skills that
 - Outside `~/.claude/skills/`, it never replaces a symlink that points somewhere else. That covers `~/.local/bin/` and the Codex and Antigravity folders, where other tools install their own skills.
 - It never links a command that would shadow another command on `PATH`.
 - If two sources have a skill or a command with the same name, the first source in name order wins, and skillsync reports the clash.
-- It removes only links that point into its own sources.
+- It removes only links that point into its own sources. A link that goes back out of them through `..` does not count as its own.
 - It does not link the names listed in `~/.config/skillsync/exclude` (one name per line) on that machine, for any agent.
 - If a Codex or Antigravity folder has no allow file, skillsync does not touch it, and does not create it.
 - If a folder is the same as one that the run already filled (for example, `~/.agents/skills` is a symlink to `~/.claude/skills`), skillsync skips it. Otherwise the prune for the allow file removes the Claude links.

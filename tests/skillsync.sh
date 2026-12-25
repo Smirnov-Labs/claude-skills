@@ -9,6 +9,10 @@ TOOL=${TOOL:-$(cd "$(dirname "$0")/.." && pwd)/bin/skillsync}
 T=$(mktemp -d /tmp/skillsync-sandbox.XXXXXX)
 mkdir -p "$T/home"; export HOME=$T/home
 unset SKILLSYNC_CONFIG_DIR
+# GIT_DIR, GIT_INDEX_FILE and the rest (set inside a git hook, say) would point the fixture commits at another repo
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+export GIT_CONFIG_NOSYSTEM=1
 export SKILLSYNC_HOME=$T/src CLAUDE_SKILLS_DIR=$T/skills SKILLSYNC_BIN_DIR=$T/bin XDG_CONFIG_HOME=$T/cfg
 export CODEX_SKILLS_DIR=$T/codex AGENTS_SKILLS_DIR=$T/agents GEMINI_SKILLS_DIR=$T/gemini
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
@@ -122,9 +126,16 @@ check "skill gone from the sources: its Codex link pruned, the name warns" '[ -d
 echo zeta > "$T/cfg/skillsync/exclude"; run link
 check "an excluded name is linked nowhere, and is not called unknown" '[ ! -L $T/agents/zeta ] && [ ! -L $T/gemini/zeta ] && [ ! -L $T/skills/zeta ] && ! echo "$out" | grep -q "no skill named zeta"'
 rm -f "$T/cfg/skillsync/exclude"; run link
+rm "$T/gemini/zeta"; ln -s "$SKILLSYNC_HOME/../elsewhere/alpha" "$T/gemini/zeta"   # starts with the source path, then leaves it
+ln -s "$SKILLSYNC_HOME/../elsewhere/alpha" "$T/gemini/escape"
+run link
+check "a link that leaves the sources through .. is neither replaced nor pruned" '[ "$(readlink $T/gemini/zeta)" = "$SKILLSYNC_HOME/../elsewhere/alpha" ] && [ -L $T/gemini/escape ] && echo "$out" | grep -q "gemini/zeta points at"'
+rm "$T/gemini/zeta" "$T/gemini/escape"; run link
 ln -s "$T/skills" "$T/claude-alias"
 out=$(AGENTS_SKILLS_DIR=$T/claude-alias "$TOOL" link 2>&1)
 check "an agents folder that is the Claude folder is skipped; Claude keeps every skill" '[ -L $T/skills/alpha ] && [ -L $T/skills/orca-linear ] && [ -L $T/skills/zeta ] && echo "$out" | grep -q "claude-alias is the same folder"'
+out=$(AGENTS_SKILLS_DIR=/$T/skills "$TOOL" link 2>&1)
+check "the Claude folder spelled another way (//) is skipped too" '[ -L $T/skills/alpha ] && [ -L $T/skills/orca-linear ] && echo "$out" | grep -q "is the same folder"'
 out=$(unset CODEX_SKILLS_DIR AGENTS_SKILLS_DIR GEMINI_SKILLS_DIR; "$TOOL" link 2>&1)
 check "default folders are under HOME" '[ -d $HOME/.codex/skills ] && [ -L $HOME/.agents/skills/zeta ] && [ -L $HOME/.gemini/config/skills/zeta ]'
 mkdir -p "$T/cfg2"; echo alpha > "$T/cfg2/codex.allow"
