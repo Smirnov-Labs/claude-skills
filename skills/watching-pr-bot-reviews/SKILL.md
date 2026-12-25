@@ -144,7 +144,9 @@ and the line says how many more there are.
   `--mine`, `--state open|closed|merged|all` (closed includes merged), `--limit N` (default 50;
   the totals line says how many matched).
 - **Checks** count the latest run of each check, as `gh pr checks` does, so a failed run that a
-  later run replaced does not count. A queued rerun counts as pending.
+  later run replaced does not count. A queued rerun counts as pending. To tell runs apart, `list`
+  reads their workflow, so like `gh pr checks` it needs read access to Actions. Without that
+  access, `list` exits 3 and says so. `prbots <PR>` and `wait` do not need it.
 - **Exit**: 0 when prbots read every PR. 1 when a PR you named does not exist: it gets a
   `not found` line, and prbots prints the rest. 3 for a usage error or a failed read. A rate limit
   is always exit 3, never "no checks".

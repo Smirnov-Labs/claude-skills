@@ -45,6 +45,9 @@ case "$1 $2" in
     echo call >> "$FAKE/calls.log"
     case "$*" in *"fragment PR on PullRequest"* | *"node(id:"*) exec python3 -I "$FAKE/list-gh.py" "$@" ;; esac
     case "$*" in *'pullRequest(number:$p)'*) ;; *) echo "fake gh: a query it does not know: $*" >&2; exit 9 ;; esac
+    case "${FAKE_NO_ACTIONS:-} $*" in 1*workflowRun*)   # a token that may not read Actions
+      echo '{"data":null,"errors":[{"type":"FORBIDDEN","path":["repository","pullRequest","commits"],"message":"Resource not accessible by integration"}]}'
+      echo "gh: Resource not accessible by integration" >&2; exit 1 ;; esac
     if [ -s "$FAKE/queue" ]; then
       read -r next < "$FAKE/queue"
       tail -n +2 "$FAKE/queue" > "$FAKE/queue.new"; mv "$FAKE/queue.new" "$FAKE/queue"
@@ -273,6 +276,8 @@ for alias, cid, after in re.findall(r'(c\d+): node\(id:"([^"]+)"\)\{\.\.\.on Com
 if not data:
     sys.stderr.write("fake gh: a query it does not know: %s\n" % q[:200])
     sys.exit(9)
+if os.environ.get("FAKE_NO_ACTIONS") and "workflowRun" in q:   # a token that may not read Actions
+    errors.append({"type": "FORBIDDEN", "path": [next(iter(data)), "workflowRun"], "message": "Resource not accessible by integration"})
 answer = {"data": data}
 if errors:
     answer["errors"] = errors
@@ -484,8 +489,14 @@ use clean; FAKE_GH_FAIL=ratelimit run 42 -R acme/webapp
 check "status, rate limited while reading the workflows: exit 3, the SAR is not dropped quietly" '[ $rc -eq 3 ] && has "rate limit" && ! has verdict'
 use clean; FAKE_WF_FAIL=502 run 42 -R acme/webapp
 check "status: any failed read of the workflows is exit 3, not a gate without the SAR" '[ $rc -eq 3 ] && has "could not read acme/webapp'"'"'s workflows" && ! has verdict'
-use clean; FAKE_WF_FAIL=403 run 42 -R acme/webapp --json
-check "status: a token that may not read Actions keeps the old default, codex and ci" '[ $rc -eq 0 ] && json ".need == [\"codex\", \"ci\"]"'
+use clean; FAKE_WF_FAIL=403 FAKE_NO_ACTIONS=1 run 42 -R acme/webapp --json
+check "status: a token that may not read Actions keeps the old default, codex and ci" '[ $rc -eq 0 ] && json ".need == [\"codex\", \"ci\"] and .verdict == \"CLEAN\""'
+use clean; FAKE_NO_ACTIONS=1 run wait 42 -R acme/webapp --need codex,ci --timeout 5s --interval 1
+check "wait: a token that may not read Actions still gets a verdict" '[ $rc -eq 0 ] && has "verdict CLEAN"'
+use clean; FAKE_NO_ACTIONS=1 land 42 -R acme/webapp --need codex --dry-run
+check "prland: a token that may not read Actions still passes the gate" '[ $rc -eq 0 ] && has "gate     CLEAN"'
+FAKE_NO_ACTIONS=1 run list 42 -R acme/webapp
+check "list: a token that may not read Actions is a failed read, with the reason" '[ $rc -eq 3 ] && has "Resource not accessible" && ! has "acme/webapp#42 "'
 use clean; FAKE_GH_FAIL=network run wait 42 -R acme/webapp --need codex --timeout 5s --interval 1
 check "wait, no answer from GitHub: exit 3 at once" '[ $rc -eq 3 ] && [ $took -lt 4 ] && has "GitHub read failed"'
 

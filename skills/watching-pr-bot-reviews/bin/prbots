@@ -192,18 +192,23 @@ gql() {
 }
 
 # Check results and review threads come 100 a page. follow_up fetches the rest for the PR nodes in
-# the JSON array file $1, in place: one batched call per round (50 pages each), at most FOLLOW_ROUNDS
-# rounds. Whatever is still unread after that keeps hasNextPage, and the output says the count is a
-# minimum. A page that was asked for and did not come, or a cursor that does not move, is a failed read.
+# the JSON array file $1, in place, asking for the check fields $2: one batched call per round (50
+# pages each), at most FOLLOW_ROUNDS rounds. Whatever is still unread after that keeps hasNextPage,
+# and the output says the count is a minimum. A page that was asked for and did not come, or a
+# cursor that does not move, is a failed read.
 FOLLOW_ROUNDS=10
-CTX_FIELDS='__typename ...on CheckRun{databaseId name status conclusion checkSuite{workflowRun{event workflow{name}}}}
+# status and wait: the fields they always read, which need no Actions permission
+CTX_STATUS='__typename ...on CheckRun{name status conclusion} ...on StatusContext{context state}'
+# list also tells runs of one check apart by workflow and event, as gh pr checks does. That needs
+# read access to Actions (checkSuite.workflowRun), so only list asks for it.
+CTX_LIST='__typename ...on CheckRun{databaseId name status conclusion checkSuite{workflowRun{event workflow{name}}}}
 ...on StatusContext{context state createdAt}'
 follow_up() {
-  local f=$1 round=0 i line
+  local f=$1 ctx=$2 round=0 i line
   while ((round < FOLLOW_ROUNDS)); do
     round=$((round + 1))
     # one query per line, as a JSON string: a query can hold newlines
-    jq -c --arg ctx "$CTX_FIELDS" '
+    jq -c --arg ctx "$ctx" '
       [to_entries[] | .key as $i | .value as $p | ($p.commits.nodes[0].commit // {}) as $cm
        | (if $p.reviewThreads.pageInfo.hasNextPage == true then
             "t\($i): node(id:\($p.id | tojson)){...on PullRequest{reviewThreads(first:100,after:\($p.reviewThreads.pageInfo.endCursor | tojson)){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}"
@@ -248,7 +253,7 @@ mergeable mergeStateStatus reviewDecision author{login}
 ready: timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{...on ReadyForReviewEvent{createdAt}}}
 forced: timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:1){nodes{...on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}
 commits(last:1){nodes{commit{id oid committedDate statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor}
-nodes{$CTX_FIELDS}}}}}}
+nodes{$CTX_STATUS}}}}}}
 reviews(last:20){nodes{author{login} submittedAt commit{oid}}}
 reviewThreads(last:50){nodes{isResolved isOutdated comments(first:6){nodes{author{login} path line originalLine body originalCommit{oid}}}}}
 comments(first:100,after:\$c){pageInfo{hasNextPage endCursor} nodes{author{login} createdAt url body}}}}}"
@@ -271,7 +276,7 @@ fetch() {
   [[ $(jq -r '.pr == null' "$TMP/raw.json") == false ]] || die "no PR #$PR in $REPO"
   # the rest of HEAD's checks, past the first 100
   jq '[.pr]' "$TMP/raw.json" >"$TMP/pr.json"
-  follow_up "$TMP/pr.json"
+  follow_up "$TMP/pr.json" "$CTX_STATUS"
   jq --slurpfile p "$TMP/pr.json" '.pr = $p[0][0]' "$TMP/raw.json" >"$TMP/raw.new"
   mv "$TMP/raw.new" "$TMP/raw.json"
 }
@@ -509,7 +514,7 @@ exit_for() { case $1 in CLEAN) exit 0 ;; PENDING) exit 2 ;; *) exit 1 ;; esac; }
 LIST_BATCH=50   # PRs per GraphQL call, for named PRs and for search pages
 PR_FRAGMENT="fragment PR on PullRequest{id number url title state isDraft createdAt updatedAt mergedAt closedAt
 headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision author{login} repository{nameWithOwner}
-commits(last:1){nodes{commit{id oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{$CTX_FIELDS}}}}}}
+commits(last:1){nodes{commit{id oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage endCursor} nodes{$CTX_LIST}}}}}}
 reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isResolved}}}"
 
 # A raw PR node (all pages read) -> one --json row
@@ -655,7 +660,7 @@ list_main() {
   fi
   { jq -c '.pr // empty' "$TMP/named.jsonl"; jq -c '.[]' "$TMP/listed.json"; } |
     jq -s 'reduce .[] as $p ([]; if any(.[]; .url == $p.url) then . else . + [$p] end)' >"$TMP/nodes.json"
-  follow_up "$TMP/nodes.json"
+  follow_up "$TMP/nodes.json" "$CTX_LIST"
 
   jq -n --slurpfile nodes "$TMP/nodes.json" --slurpfile named "$TMP/named.jsonl" --slurpfile matched "$TMP/matched.txt" \
     --slurpfile listed "$TMP/listed.json" --rawfile queries "$TMP/searches.txt" --argjson calls "$GQL_CALLS" "$JQ_DEFS $JQ_ROW"'
