@@ -149,11 +149,15 @@ busy_reason() {
 }
 take_lock() {   # the lock is a symlink whose target is the owner's PID: ln -s is atomic
   ln -s "$$" "$lock" 2>/dev/null && return 0
+  # The owner may be gone. Take over only under a second lock, and read the owner again
+  # there, so two runs that both saw a dead owner cannot both take over.
+  find "$lock.takeover" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null || true
+  mkdir "$lock.takeover" 2>/dev/null || return 1
   holder=$(readlink "$lock" 2>/dev/null || true)
-  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then   # its owner is gone
-    rm -f "$lock"; ln -s "$$" "$lock" 2>/dev/null && return 0
-  fi
-  return 1
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f "$lock"; fi
+  if ln -s "$$" "$lock" 2>/dev/null; then got=0; else got=1; fi
+  rmdir "$lock.takeover" 2>/dev/null || true
+  return "$got"
 }
 waited=0
 while :; do
@@ -173,7 +177,9 @@ cleanup() {
   if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi
   if [ -n "$udid" ]; then
     if [ "$keep" = 1 ]; then
-      say "kept simulator $udid. Delete it when done: xcrun simctl shutdown $udid; xcrun simctl delete $udid"
+      # A new name, so a later run does not take it for one a killed run left behind.
+      xcrun simctl rename "$udid" "ios-sim-verify-kept-$$" >/dev/null 2>&1 || true
+      say "kept simulator $udid (ios-sim-verify-kept-$$). Delete it when done: xcrun simctl shutdown $udid; xcrun simctl delete $udid"
     else
       xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
       if xcrun simctl delete "$udid" >/dev/null 2>&1; then say "deleted simulator $udid"
@@ -206,7 +212,7 @@ xcrun simctl list -j runtimes > "$work/runtimes.json" || die 1 "xcrun simctl lis
 xcrun simctl list -j devicetypes > "$work/devicetypes.json" || die 1 "xcrun simctl list failed"
 
 # A run that was killed can leave its simulator behind. Its name carries its PID:
-# delete those whose run is gone. Other simulators are never touched.
+# delete those whose run is gone. Other simulators, kept ones included, are never touched.
 stale=$(python3 -I -c '
 import json, re, sys
 for runtime, devices in json.load(open(sys.argv[1])).get("devices", {}).items():
@@ -304,10 +310,9 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], "Build", "Products", sys.
 xcrun simctl install "$udid" "$app" || die 1 "xcrun simctl install failed"
 say "launching $IOS_BUNDLE_ID ${launch_args[*]+${launch_args[*]}}"
 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID" ${launch_args[@]+"${launch_args[@]}"} || die 1 "xcrun simctl launch failed"
-running() {   # read the whole list first: grep -q would cut the pipe short
-  jobs=$(xcrun simctl spawn "$udid" launchctl list 2>/dev/null || true)
-  case $jobs in *"UIKitApplication:${IOS_BUNDLE_ID}["*) return 0 ;; esac
-  return 1
+running() {   # the app's launchd job must have a PID: a crashed app can keep its row with "-"
+  xcrun simctl spawn "$udid" launchctl list 2>/dev/null \
+    | awk -v job="UIKitApplication:${IOS_BUNDLE_ID}[" 'index($3, job) == 1 && $1 ~ /^[0-9]+$/ { up = 1 } END { exit !up }'
 }
 sleep "$settle"
 quit_msg="the app is not running after launch: it crashed or quit. Crash reports are in ~/Library/Logs/DiagnosticReports"

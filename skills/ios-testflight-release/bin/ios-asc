@@ -9,7 +9,7 @@ usage:
                  (--what-to-test TEXT | --what-to-test-file FILE)
                  [--locale en-US] [--allow-external] [--interval S] [--timeout S]
 
-  latest   the newest uploaded build of the app
+  latest   the newest uploaded iOS build of the app
   status   one build: processing state, beta state, group, What to Test. Exit 1 if
            App Store Connect does not have it
   wait     block until Apple has processed the build: one call, not a sleep loop
@@ -293,7 +293,7 @@ class ASC:
         self._token, self._made = signing_input + "." + b64url(signature), time.time()
         return self._token
 
-    def call(self, label, method, path, params=None, body=None):
+    def call(self, label, method, path, params=None, body=None, timeout=60.0):
         url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
@@ -301,7 +301,7 @@ class ASC:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as err:
@@ -328,14 +328,15 @@ def app_id(api, args):
     return args.app_id
 
 
-def find_build(api, app, build=None, version=None):
-    params = {"filter[app]": app, "sort": "-uploadedDate", "limit": "1",
-              "include": "buildBetaDetail,preReleaseVersion"}
+def find_build(api, app, build=None, version=None, timeout=60.0):
+    # iOS builds only: a multiplatform app can have a macOS build with the same number.
+    params = {"filter[app]": app, "filter[preReleaseVersion.platform]": "IOS", "sort": "-uploadedDate",
+              "limit": "1", "include": "buildBetaDetail,preReleaseVersion"}
     if build:
         params["filter[version]"] = build
     if version:
         params["filter[preReleaseVersion.version]"] = version
-    doc = api.call("builds", "GET", "/v1/builds", params)
+    doc = api.call("builds", "GET", "/v1/builds", params, timeout=timeout)
     rows = doc.get("data", [])
     if not rows:
         return None
@@ -402,8 +403,9 @@ def wait_valid(api, app, args):
     deadline = time.monotonic() + args.timeout
     last = None
     while True:
+        budget = max(1.0, min(60.0, deadline - time.monotonic()))   # a slow answer cannot outlast --timeout
         try:
-            row = find_build(api, app, args.build, args.version)
+            row = find_build(api, app, args.build, args.version, timeout=budget)
             state = row["processing"] if row else "not listed yet"
         except ApiError as err:
             if not err.transient:

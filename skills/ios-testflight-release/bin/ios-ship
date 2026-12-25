@@ -97,6 +97,7 @@ expand_home() { case $1 in "~/"*) printf '%s' "$HOME/${1#\~/}" ;; *) printf '%s'
 if [ -n "$config" ]; then
   config=$(expand_home "$config")
   [ -f "$config" ] || die 2 "config file $config not found"
+  case $config in /*) ;; *) config="$PWD/$config" ;; esac
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(printf '%s' "${line%$'\r'}" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/[[:space:]]+$//')
     case $line in '#'*|'') continue ;; *=*) ;; *) continue ;; esac
@@ -193,11 +194,15 @@ busy_reason() {
 }
 take_lock() {   # the lock is a symlink whose target is the owner's PID: ln -s is atomic
   ln -s "$$" "$lock" 2>/dev/null && return 0
+  # The owner may be gone. Take over only under a second lock, and read the owner again
+  # there, so two runs that both saw a dead owner cannot both take over.
+  find "$lock.takeover" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null || true
+  mkdir "$lock.takeover" 2>/dev/null || return 1
   holder=$(readlink "$lock" 2>/dev/null || true)
-  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then   # its owner is gone
-    rm -f "$lock"; ln -s "$$" "$lock" 2>/dev/null && return 0
-  fi
-  return 1
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f "$lock"; fi
+  if ln -s "$$" "$lock" 2>/dev/null; then got=0; else got=1; fi
+  rmdir "$lock.takeover" 2>/dev/null || true
+  return "$got"
 }
 waited=0
 while :; do
@@ -210,22 +215,40 @@ while :; do
   sleep "$step"; waited=$((waited + step))
 done
 
-work=''
-# altool leaves an orphaned `log stream` process behind, in the folder it ran from. altool
-# runs only in $work, so stop the `log stream` processes that have $work open, and nothing else.
+work='' child=''
+# altool leaves an orphaned `log stream ... altool` process behind, in the folder it ran from.
+# altool runs only in $work, so stop those processes that have $work open, and nothing else.
 stop_leftovers() {
   [ -n "$work" ] && command -v lsof >/dev/null 2>&1 || return 0
   for pid in $(lsof -t +d "$work" 2>/dev/null | sort -u); do
     [ "$pid" = "$$" ] && continue
     case "$(ps -o command= -p "$pid" 2>/dev/null)" in
-      *"log stream"*) kill "$pid" 2>/dev/null && say "stopped the log stream altool left behind (PID $pid)" ;;
+      *"log stream"*altool*)   # it can exit by itself before the kill: that is fine too
+        if kill "$pid" 2>/dev/null; then say "stopped the log stream altool left behind (PID $pid)"; fi ;;
     esac
   done
+  return 0
 }
 # shellcheck disable=SC2329  # run by the EXIT trap
 finish_up() {
-  stop_leftovers
+  if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+  stop_leftovers || true
   if [ "$(readlink "$lock" 2>/dev/null)" = "$$" ]; then rm -f "$lock"; fi
+}
+run_logged() {   # run_logged <log> <command...>: in the background, so INT or TERM stops it at once
+  log=$1; shift
+  "$@" > "$log" 2>&1 &
+  child=$!
+  rc=0
+  wait "$child" || rc=$?
+  child=''
+  return "$rc"
+}
+resume_cmd() {   # resume_cmd [args...]: the ios-asc finish command, with the settings this run used
+  set -- --app-id "$IOS_APP_ID" --key-file "$key_file" --build "$build" --version "$version" "$@"
+  if [ -n "$config" ]; then set -- --config "$config" "$@"; fi
+  printf 'ios-asc finish'
+  printf ' %q' "$@"
 }
 trap finish_up EXIT
 trap 'exit 130' INT
@@ -339,16 +362,16 @@ if [ "$dry_run" = 1 ]; then
   say "  ${archive_cmd[*]}"
   say "  ${export_cmd[*]}"
   say "  xcrun altool --validate-app, then --upload-app, on the exported IPA"
-  if [ -n "$what_to_test" ]; then say "  ios-asc finish --build $build --version $version --group '$IOS_GROUP'"; fi
+  if [ -n "$what_to_test" ]; then say "  $(resume_cmd --group "$IOS_GROUP") --what-to-test-file <file>"; fi
   exit 0
 fi
 say "archiving: $IOS_SCHEME, $IOS_CONFIGURATION, $IOS_SIGNING signing (log: $work/archive.log)"
-if ! "${archive_cmd[@]}" > "$work/archive.log" 2>&1; then
+if ! run_logged "$work/archive.log" "${archive_cmd[@]}"; then
   grep -E 'error:|errSec' "$work/archive.log" | sort -u | head -20 || true
   die 1 "archive failed; full log: $work/archive.log"
 fi
 say "exporting (log: $work/export.log)"
-if ! "${export_cmd[@]}" > "$work/export.log" 2>&1; then
+if ! run_logged "$work/export.log" "${export_cmd[@]}"; then
   grep -E 'error|rsync' "$work/export.log" | head -20 || true
   die 1 "export failed; full log: $work/export.log"
 fi
@@ -404,10 +427,11 @@ fi
 mkdir -m 700 "$work/private_keys"
 ln -s "$key_file" "$work/private_keys/AuthKey_${ASC_KEY_ID}.p8"
 run_altool() {   # run_altool <log name> <altool action>: run in $work, then stop what it left behind
-  set +e
-  (cd "$work" && xcrun altool "$2" -f "$ipa" --type ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID") > "$work/$1" 2>&1
-  rc=$?
-  set -e
+  (cd "$work" && exec xcrun altool "$2" -f "$ipa" --type ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID") > "$work/$1" 2>&1 &
+  child=$!
+  rc=0
+  wait "$child" || rc=$?
+  child=''
   stop_leftovers
   if [ "$rc" -ne 0 ]; then
     grep -v -i -E 'token|password|bearer' "$work/$1" | tail -15 || true
@@ -426,7 +450,7 @@ say "uploaded $IOS_BUNDLE_ID $version ($build) from $sha at $uploaded_at"
 say "kept: the archive, the IPA and the logs in $work"
 
 if [ -z "$what_to_test" ]; then
-  say "next: ios-asc finish --build $build --version $version --group <internal group> --what-to-test-file <file>"
+  say "next: $(resume_cmd) --group <internal group> --what-to-test-file <file>"
   exit 0
 fi
 printf '%s\n' "$what_to_test" > "$work/what-to-test.txt"
@@ -437,6 +461,6 @@ set +e
 rc=$?
 set -e
 if [ "$rc" -eq 5 ]; then
-  say "uploaded, and Apple is still processing it. Run: ios-asc finish --build $build --version $version --group '$IOS_GROUP' --what-to-test-file $work/what-to-test.txt"
+  say "uploaded, and Apple is still processing it. Run: $(resume_cmd --group "$IOS_GROUP" --what-to-test-file "$work/what-to-test.txt")"
 fi
 exit "$rc"

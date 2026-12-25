@@ -75,7 +75,7 @@ A flag beats the file, and the file beats the environment. `ios-asc` signs its t
 | Block until Apple has processed it | `ios-asc wait --config <file> --build 57` |
 | Add to the group and set What to Test | `ios-asc finish --config <file> --build 57 --what-to-test-file notes.txt` |
 
-`ios-asc wait` and `finish` stop at `--timeout` (540 s by default), which fits a 10-minute tool limit. On exit 5, run the same command again. `--help` on either command lists every flag.
+`ios-asc` reads iOS builds only. `ios-asc wait` and `finish` stop at `--timeout` (540 s by default), which fits a 10-minute tool limit. On exit 5, run the same command again. `--help` on either command lists every flag.
 
 | Exit | ios-ship | ios-asc |
 |---|---|---|
@@ -93,7 +93,7 @@ A flag beats the file, and the file beats the environment. `ios-asc` signs its t
 - **Runs one build at a time.** It refuses when the 1-minute load is above the CPU count (`--max-load`), when another `xcodebuild` runs, or when another `ios-ship` or `ios-sim-verify` holds the shared lock.
 - **Signs two ways.** Cloud-managed signing passes the API key to `xcodebuild` (`-allowProvisioningUpdates -authenticationKeyPath ...`). Manual signing uses the project's profiles and your export options plist.
 - **Checks the IPA before upload.** It must be signed for distribution, have an App Store profile (`beta-reports-active` true, `get-task-allow` false, no device list), and carry the bundle ID, version and build in the app and in every extension.
-- **Cleans up after altool.** altool leaves a `log stream` process running in the folder it ran from. `ios-ship` runs altool only in its scratch folder, then stops the `log stream` processes that have that folder open, and no others. It never uses `pkill`.
+- **Cleans up after altool.** altool leaves a `log stream` process running in the folder it ran from. `ios-ship` runs altool only in its scratch folder, then stops the `log stream ... altool` processes that have that folder open, and no others. It never uses `pkill`. INT or TERM stops a running archive, export or upload, and releases the lock.
 - **Keeps the key in one place.** altool finds the key through a link in the scratch folder. The key is never copied or printed.
 
 ## Common mistakes

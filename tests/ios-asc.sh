@@ -23,7 +23,7 @@ unset IOS_SHIP_CONFIG IOS_GROUP IOS_BUNDLE_ID
 PY=(python3)
 
 cat > "$T/fake.py" <<'EOF'
-import json, sys, urllib.parse
+import json, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE, LOG, TOKENS, PORT_FILE = sys.argv[1:5]
 
@@ -46,7 +46,12 @@ class H(BaseHTTPRequestHandler):
             rows = [{"type": "apps", "id": a["id"]} for a in st.get("apps", []) if a["bundleId"] == q.get("filter[bundleId]")]
             return self.send(200, {"data": rows})
         if m == "GET" and p == "/v1/builds":
+            if st.get("delay"):   # a slow answer: the client has given up by then, so change nothing
+                time.sleep(st["delay"])
+                try: return self.send(200, {"data": []})
+                except OSError: return
             rows = [b for b in st["builds"] if b["app"] == q.get("filter[app]")]
+            if "filter[preReleaseVersion.platform]" in q: rows = [b for b in rows if b.get("platform", "IOS") == q["filter[preReleaseVersion.platform]"]]
             if "filter[version]" in q: rows = [b for b in rows if b["build"] == q["filter[version]"]]
             if "filter[preReleaseVersion.version]" in q: rows = [b for b in rows if b["version"] == q["filter[preReleaseVersion.version]"]]
             if "filter[betaGroups]" in q:
@@ -133,6 +138,12 @@ check "status of a build App Store Connect lacks exits 1" '[ $rc -eq 1 ] && [[ $
 run status --build 42 --group "Internal Testers"
 check "status reads group membership by filtering builds, never the 403 route" '[ $rc -eq 0 ] && [[ $out == *"in group Internal Testers: no"* ]] && [ "$(hits "GET /v1/builds/b42/betaGroups")" -eq 0 ]'
 
+state "{\"builds\":[$(build b42 42 1.2 2026-01-02T00:00:00Z VALID),$(build m43 43 1.2 2026-01-03T00:00:00Z VALID | sed 's/}$/,"platform":"MAC_OS"}/')],$GRP,\"members\":{}}"
+run status --build 43
+check "a macOS build with the build number does not count as the iOS build" '[ $rc -eq 1 ]'
+run latest
+check "latest skips a newer macOS build" '[ $rc -eq 0 ] && [[ $out == *"build: 1.2 (42)"* ]]'
+
 state "{\"apps\":[{\"id\":\"1234567890\",\"bundleId\":\"com.example.app\"}],\"builds\":[$(build b42 42 1.2 2026-01-02T00:00:00Z VALID)],$GRP,\"members\":{}}"
 IOS_APP_ID='' run latest --bundle-id com.example.app
 check "without an app ID it looks the app up by bundle ID" '[ $rc -eq 0 ] && [ "$(hits "GET /v1/apps filter%5BbundleId%5D=com.example.app")" -eq 1 ]'
@@ -155,6 +166,11 @@ check "wait exits 5 at --timeout while Apple is still processing" '[ $rc -eq 5 ]
 state "{\"builds\":[$(build b42 42 1.2 2026-01-02T00:00:00Z PROCESSING INVALID)],$GRP,\"members\":{}}"
 run wait --build 42 --interval 0.2 --timeout 10
 check "wait exits 4 when Apple marks the build INVALID" '[ $rc -eq 4 ]'
+state "{\"delay\":6,\"builds\":[$(build b42 42 1.2 2026-01-02T00:00:00Z PROCESSING)],$GRP,\"members\":{}}"
+started=$(date +%s); run wait --build 42 --interval 0.2 --timeout 2
+# shellcheck disable=SC2034  # read inside the check below
+took=$(( $(date +%s) - started ))
+check "a slow API cannot hold wait past --timeout" '[ $rc -eq 5 ] && [ "$took" -le 4 ]'
 
 # ---- finishing
 state "{\"builds\":[$(build b42 42 1.2 2026-01-02T00:00:00Z PROCESSING VALID)],$GRP,\"members\":{}}"

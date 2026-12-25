@@ -13,7 +13,7 @@ Other sessions and people use the simulators already on the Mac. They hold their
 
 - Never pass `booted` or a device name to `simctl`. If two simulators are booted, `booted` can pick the wrong one. Use the UDID that `ios-sim-verify` prints.
 - Never run `xcrun simctl erase all`, `shutdown all` or `delete unavailable`. Never erase or delete a simulator you did not create.
-- `ios-sim-verify` names its simulator `ios-sim-verify-<PID>`. When a run is killed before it can clean up, the next run deletes that simulator, because its PID is gone. It deletes no other simulator.
+- `ios-sim-verify` names its simulator `ios-sim-verify-<PID>`. When a run is killed before it can clean up, the next run deletes that simulator, because its PID is gone. A simulator kept with `--keep-sim` gets the name `ios-sim-verify-kept-<PID>`, and no run deletes it. It deletes no other simulator.
 
 ## Commands
 
@@ -65,5 +65,5 @@ Dynamic Type sizes, smallest first: `extra-small`, `small`, `medium`, `large` (t
 
 - **`--project` for an app that uses CocoaPods.** The project alone lacks the pods and does not build. Use `--workspace`.
 - **`xcodebuild test` against a shared simulator.** Its parallel testing also starts clones of that simulator. `--test` runs on the private simulator with parallel testing off.
-- **Reading a running process as success.** `ios-sim-verify` checks that the app still runs after `--wait` seconds (default 5), and fails if it quit. A crash report is in `~/Library/Logs/DiagnosticReports`.
+- **Reading a running process as success.** `ios-sim-verify` checks that the app still has a process after `--wait` seconds (default 5), and fails if it quit. A crash report is in `~/Library/Logs/DiagnosticReports`.
 - **Looking for a Simulator window.** The tool needs none. To watch, open the device window yourself. Xcode 27 has no Simulator app; the window is in `DeviceHub` (`open /Applications/Xcode.app/Contents/Applications/DeviceHub.app`).

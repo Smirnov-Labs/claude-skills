@@ -26,6 +26,8 @@ for v in $(env | sed -n 's/^\(IOS_[A-Z_]*\|ASC_[A-Z_]*\)=.*/\1/p'); do unset "$v
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 export FAKE_LOG=$T/calls.log TMPDIR=$T/tmp FAKE_T=$T
 mkdir -p "$T/bin" "$T/tool" "$T/tmp"
+REAL_LSOF=$(command -v lsof) REAL_PS=$(command -v ps)
+export REAL_LSOF REAL_PS
 cp "$SRC" "$T/tool/ios-ship"; TOOL=$T/tool/ios-ship
 
 # ---- fakes
@@ -49,6 +51,7 @@ case $args in
     [ -e dirty.txt ] && echo "archive-saw-dirty" >> "$FAKE_LOG"
     [ -e prepared.txt ] && echo "archive-saw-prepared" >> "$FAKE_LOG"
     [ -e lib/sub.txt ] && echo "archive-saw-submodule" >> "$FAKE_LOG"
+    [ -n "${FAKE_ARCHIVE_SLEEP:-}" ] && { echo $$ > "$FAKE_T/archive.pid"; exec sleep "$FAKE_ARCHIVE_SLEEP"; }
     [ "${FAKE_FAIL:-}" = archive ] && { echo "error: No signing certificate"; exit 65; }
     while [ $# -gt 0 ]; do case $1 in -archivePath) mkdir -p "$2" ;; esac; shift; done ;;
   *) echo "xcodebuild: unexpected $args" >&2; exit 64 ;;
@@ -64,12 +67,25 @@ case $* in *--upload-app*)
   # altool leaves this behind, in the folder it ran from
   "$FAKE_T/bin/log" stream --style compact --predicate altool < /dev/null > /dev/null 2>&1 &
   echo $! >> "$FAKE_T/orphans.pid"
+  "$FAKE_T/bin/log" stream --predicate somebody-else < /dev/null > /dev/null 2>&1 &
+  echo $! >> "$FAKE_T/bystanders.pid"
   [ "${FAKE_FAIL:-}" = upload ] && { echo "ERROR: upload failed, bearer token abc123"; exit 1; }
   echo "UPLOAD SUCCEEDED" ;;
 esac
 EOF
 # A sleeper whose command line reads `log stream ...`, like the process altool leaves.
 printf '#!/usr/bin/env python3\nimport time\ntime.sleep(300)\n' > "$T/bin/log"
+# lsof and ps pass through, except that FAKE_GONE_PID plays a leftover that exits before the kill.
+cat > "$T/bin/lsof" <<'EOF'
+#!/usr/bin/env bash
+[ -n "${FAKE_GONE_PID:-}" ] && { echo "$FAKE_GONE_PID"; exit 0; }
+exec "$REAL_LSOF" "$@"
+EOF
+cat > "$T/bin/ps" <<'EOF'
+#!/usr/bin/env bash
+[ -n "${FAKE_GONE_PID:-}" ] && [ "$*" = "-o command= -p $FAKE_GONE_PID" ] && { echo "/usr/bin/log stream --predicate altool"; exit 0; }
+exec "$REAL_PS" "$@"
+EOF
 cat > "$T/bin/sysctl" <<'EOF'
 #!/usr/bin/env bash
 case $* in *vm.loadavg*) echo "{ ${FAKE_LOAD:-1.50} 1.20 1.10 }" ;; *hw.ncpu*) echo 8 ;; esac
@@ -164,8 +180,9 @@ check "the build runs in the snapshot, submodule included" '[ "$(logged "archive
 check "altool validates, then uploads, and finds the key through ./private_keys" '[ "$(logged "altool altool --validate-app")" -eq 1 ] && [ "$(logged "altool altool --upload-app")" -eq 1 ] && [ "$(logged altool-found-key)" -eq 2 ]'
 check "the log stream altool left behind is stopped" '! kill -0 "$(tail -1 "$T/orphans.pid")" 2>/dev/null && [[ $out == *"stopped the log stream altool left behind"* ]]'
 check "an unrelated log stream keeps running" 'kill -0 "$(cat "$T/unrelated.pid")" 2>/dev/null'
+check "a log stream in the scratch folder that is not altool's keeps running" 'kill -0 "$(tail -1 "$T/bystanders.pid")" 2>/dev/null'
 check "the lock is released and the bulky build folders are gone" '[ ! -L "$T/tmp/ios-xcodebuild.lock" ] && [ ! -e "$work/src" ] && [ -f "$work/upload.log" ]'
-check "with no What to Test it prints the ios-asc finish command" '[[ $out == *"next: ios-asc finish --build 42 --version 1.2"* ]] && [ "$(logged "ios-asc finish")" -eq 0 ]'
+check "with no What to Test it prints the ios-asc finish command, with this run's settings" '[[ $out == *"next: ios-asc finish --config $T/ship.env --app-id 1234567890 --key-file $T/AuthKey_KEYID12345.p8 --build 42 --version 1.2 --group"* ]] && [ "$(logged "ios-asc finish")" -eq 0 ]'
 check "the API key is never copied into the scratch folder" '[ -L "$work/private_keys/AuthKey_KEYID12345.p8" ] && [ "$(grep -rl "^key$" "$work" | wc -l)" -eq 0 ]'
 
 # ---- the repo gates
@@ -245,7 +262,19 @@ reset_fakes
 run --what-to-test "Try the new export screen" --group "Internal Testers"
 check "--what-to-test runs ios-asc finish with the group and the text" '[ $rc -eq 0 ] && [ "$(logged "ios-asc finish .*--build 42 --version 1.2 --group Internal Testers")" -eq 1 ] && [ "$(logged "notes: Try the new export screen")" -eq 1 ]'
 FAKE_ASC_FINISH=5 run --what-to-test "x" --group "Internal Testers"
-check "when Apple is still processing it exits 5 with the command to run" '[ $rc -eq 5 ] && [[ $out == *"still processing it. Run: ios-asc finish"* ]]'
+check "when Apple is still processing it exits 5 with the command to run" '[ $rc -eq 5 ] && [[ $out == *"still processing it. Run: ios-asc finish --config $T/ship.env --app-id 1234567890"*"--group Internal\ Testers --what-to-test-file "* ]]'
+sleep 300 & gone=$!; kill "$gone"; wait "$gone" 2>/dev/null
+FAKE_GONE_PID=$gone run
+check "a leftover that exits before the kill does not stop the release" '[ $rc -eq 0 ] && [[ $out == *"uploaded com.example.demo"* ]] && [ ! -L "$T/tmp/ios-xcodebuild.lock" ]'
+: > "$FAKE_LOG"
+(cd "$T/repo" && FAKE_ARCHIVE_SLEEP=60 exec "$TOOL" --config "$T/ship.env") > "$T/term.out" 2>&1 &
+tool=$!
+for _ in $(seq 100); do [ -s "$T/archive.pid" ] && break; sleep 0.1; done
+started=$(date +%s); kill -TERM "$tool"; wait "$tool"; rc=$?; out=$(cat "$T/term.out")
+# shellcheck disable=SC2034  # read inside the check below
+took=$(( $(date +%s) - started ))
+check "a TERM during the archive stops xcodebuild at once and releases the lock" '[ $rc -eq 143 ] && [ "$took" -le 5 ] && ! kill -0 "$(cat "$T/archive.pid")" 2>/dev/null && [ ! -L "$T/tmp/ios-xcodebuild.lock" ]'
+rm -f "$T/archive.pid"
 run --what-to-test "x"
 check "--what-to-test without a group is a usage error" '[ $rc -eq 2 ]'
 out=$(cd "$T/repo" && "$TOOL" 2>&1); rc=$?

@@ -32,7 +32,8 @@ cat > "$T/devices.json" <<EOF
 {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
   {"name": "iPhone 16", "udid": "SHARED-1", "state": "Booted"},
   {"name": "ios-sim-verify-$(cat "$T/alive.pid")", "udid": "LIVE-RUN-1", "state": "Booted"},
-  {"name": "ios-sim-verify-$dead", "udid": "DEAD-RUN-1", "state": "Shutdown"}]}}
+  {"name": "ios-sim-verify-$dead", "udid": "DEAD-RUN-1", "state": "Shutdown"},
+  {"name": "ios-sim-verify-kept-$dead", "udid": "KEPT-1", "state": "Booted"}]}}
 EOF
 cat > "$T/runtimes.json" <<'EOF'
 {"runtimes": [
@@ -56,7 +57,8 @@ case $1 in
   create) echo "create $2 $3 $4" >> "$FAKE_LOG"; echo NEW-SIM-1 ;;
   launch) shift; line="launch $1 $2"; shift 2; for a in "$@"; do line="$line [$a]"; done; echo "$line" >> "$FAKE_LOG"; echo "com.example.demo: 4242" ;;
   spawn) echo "spawn $2" >> "$FAKE_LOG"
-         [ -e "$FAKE_T/crash" ] || echo "4242 0 UIKitApplication:com.example.demo[a1b2][rb-legacy]" ;;
+         if [ ! -e "$FAKE_T/crash" ]; then printf '4242\t0\tUIKitApplication:com.example.demo[a1b2][rb-legacy]\n'
+         elif [ -s "$FAKE_T/crash" ]; then printf -- '-\t11\tUIKitApplication:com.example.demo[a1b2][rb-legacy]\n'; fi ;;
   io) echo "io $2 $3 $4" >> "$FAKE_LOG"; echo PNG > "$4" ;;
   *) echo "$*" >> "$FAKE_LOG" ;;
 esac
@@ -68,7 +70,7 @@ dd='' action="${*: -1}"
 while [ $# -gt 0 ]; do [ "$1" = -derivedDataPath ] && dd=$2; shift; done
 case $action in
   build|build-for-testing)
-    [ -n "${FAKE_BUILD_SLEEP:-}" ] && { echo $$ > "$FAKE_T/build.pid"; sleep "$FAKE_BUILD_SLEEP"; }
+    [ -n "${FAKE_BUILD_SLEEP:-}" ] && { echo $$ > "$FAKE_T/build.pid"; exec sleep "$FAKE_BUILD_SLEEP"; }
     [ "${FAKE_FAIL:-}" = build ] && { echo "Demo.swift:3: error: cannot find 'x' in scope"; exit 65; }
     for app in Other:com.example.other Demo:com.example.demo; do
       mkdir -p "$dd/Build/Products/Debug-iphonesimulator/${app%%:*}.app"
@@ -96,7 +98,7 @@ check "it builds for this simulator only, with its own build folder" '[ "$(logge
 check "it installs the app with the bundle ID, not another product" '[ "$(logged "install NEW-SIM-1 $T/dd/Build/Products/Debug-iphonesimulator/Demo.app")" -eq 1 ]'
 check "on exit it shuts down and deletes the simulator it made" '[ "$(logged "shutdown NEW-SIM-1")" -eq 1 ] && [ "$(logged "delete NEW-SIM-1")" -eq 1 ] && [ "$(line_of "io NEW-SIM-1")" -lt "$(line_of "delete NEW-SIM-1")" ]'
 check "it deletes a simulator a dead run left behind" '[ "$(logged "delete DEAD-RUN-1")" -eq 1 ]'
-check "it never touches a shared simulator or a live run's" '[ "$(logged SHARED-1)" -eq 0 ] && [ "$(logged LIVE-RUN-1)" -eq 0 ] && [ "$(logged booted)" -eq 0 ]'
+check "it never touches a shared, a live run's or a kept simulator" '[ "$(logged SHARED-1)" -eq 0 ] && [ "$(logged LIVE-RUN-1)" -eq 0 ] && [ "$(logged KEPT-1)" -eq 0 ] && [ "$(logged booted)" -eq 0 ]'
 check "the lock is released" '[ ! -L "$T/tmp/ios-xcodebuild.lock" ]'
 
 # ---- options
@@ -117,7 +119,7 @@ check "--launch-args are split as a shell would split them" '[ "$(logged "launch
 run --launch-args '-Name "unclosed'
 check "an unmatched quote in --launch-args is a usage error" '[ $rc -eq 2 ] && [ "$(logged "create ")" -eq 0 ]'
 run --keep-sim
-check "--keep-sim leaves the simulator and prints how to delete it" '[ $rc -eq 0 ] && [ "$(logged "delete NEW-SIM-1")" -eq 0 ] && [[ $out == *"xcrun simctl delete NEW-SIM-1"* ]]'
+check "--keep-sim leaves the simulator, renames it out of the sweep and prints how to delete it" '[ $rc -eq 0 ] && [ "$(logged "delete NEW-SIM-1")" -eq 0 ] && [ "$(logged "rename NEW-SIM-1 ios-sim-verify-kept-[0-9]")" -eq 1 ] && [[ $out == *"xcrun simctl delete NEW-SIM-1"* ]]'
 run --test
 check "--test builds for testing and runs the tests on this simulator, no clones" '[ $rc -eq 0 ] && [ "$(logged "build-for-testing")" -eq 1 ] && [ "$(logged "destination id=NEW-SIM-1 .*-parallel-testing-enabled NO .*test-without-building")" -eq 1 ]'
 
@@ -128,13 +130,17 @@ FAKE_FAIL='test' run --test
 check "a test failure exits 1 and deletes the simulator" '[ $rc -eq 1 ] && [[ $out == *"TEST FAILED"* ]] && [ "$(logged "delete NEW-SIM-1")" -eq 1 ] && [ "$(logged "launch")" -eq 0 ]'
 touch "$T/crash"; run
 check "an app that quits after launch exits 1 and deletes the simulator" '[ $rc -eq 1 ] && [[ $out == *"crashed or quit"* ]] && [ "$(logged "delete NEW-SIM-1")" -eq 1 ]'
+echo dash > "$T/crash"; run
+check "an app whose launchd row stays with no PID counts as quit" '[ $rc -eq 1 ] && [[ $out == *"crashed or quit"* ]]'
 rm "$T/crash"
 : > "$FAKE_LOG"
 (cd "$T/app" && FAKE_BUILD_SLEEP=60 exec "$TOOL" --project Demo.xcodeproj --scheme Demo --bundle-id com.example.demo --derived-data "$T/dd") > "$T/term.out" 2>&1 &
 tool=$!
 for _ in $(seq 100); do [ -s "$T/build.pid" ] && break; sleep 0.1; done
-kill -TERM "$tool"; wait "$tool"; rc=$?; out=$(cat "$T/term.out")
-check "a TERM during the build stops it and deletes the simulator" '[ $rc -eq 143 ] && [ "$(logged "delete NEW-SIM-1")" -eq 1 ] && ! kill -0 "$(cat "$T/build.pid")" 2>/dev/null'
+started=$(date +%s); kill -TERM "$tool"; wait "$tool"; rc=$?; out=$(cat "$T/term.out")
+# shellcheck disable=SC2034  # read inside the check below
+took=$(( $(date +%s) - started ))
+check "a TERM during the build stops it at once and deletes the simulator" '[ $rc -eq 143 ] && [ "$took" -le 5 ] && [ "$(logged "delete NEW-SIM-1")" -eq 1 ] && ! kill -0 "$(cat "$T/build.pid")" 2>/dev/null'
 
 # ---- gates
 FAKE_LOAD=40.0 run
