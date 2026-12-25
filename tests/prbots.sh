@@ -4,6 +4,9 @@
 # PR's Codex comments and threads. After prbots comments, each poll swaps in the next
 # snapshot from a queue, which plays Codex answering "@codex review". The last checks
 # run prland against the same fake, through this prbots.
+# `prbots list` sends batched queries; the fake hands those to a small Python GitHub
+# that answers from a made-up database of PRs in two repos, with pages, missing PRs and
+# rate limits.
 #   tests/prbots.sh                  test this checkout's script
 #   TOOL=/path/to/prbots tests/...   test another copy
 set -uo pipefail
@@ -27,9 +30,24 @@ cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 # `api graphql` prints $FAKE/page.json, after swapping in the next snapshot named in
 # $FAKE/queue. `pr comment` logs the comment and loads the names in $FAKE_THEN into the queue.
+# Each GraphQL call adds a line to $FAKE/calls.log. `prbots list` queries go to list-gh.py.
+# FAKE_GH_FAIL=ratelimit: every API call is over the rate limit. =network: no answer at all.
+case ${FAKE_GH_FAIL:-} in
+  ratelimit)
+    case "$1 $2" in "api graphql")
+      echo '{"errors":[{"type":"RATE_LIMITED","code":"graphql_rate_limit","message":"API rate limit already exceeded for user ID 1."}]}' ;; esac
+    echo "gh: API rate limit already exceeded for user ID 1. (HTTP 403)" >&2; exit 1 ;;
+  network) echo "error connecting to api.github.com" >&2; exit 1 ;;
+esac
 case "$1 $2" in
   "api graphql")
     case "$*" in *mergeQueue*) echo '{"data":{"repository":{"mergeQueue":null}}}'; exit 0 ;; esac
+    echo call >> "$FAKE/calls.log"
+    case "$*" in *"fragment PR on PullRequest"* | *"node(id:"*) exec python3 -I "$FAKE/list-gh.py" "$@" ;; esac
+    case "$*" in *'pullRequest(number:$p)'*) ;; *) echo "fake gh: a query it does not know: $*" >&2; exit 9 ;; esac
+    case "${FAKE_NO_ACTIONS:-} $*" in 1*workflowRun*)   # a token that may not read Actions
+      echo '{"data":null,"errors":[{"type":"FORBIDDEN","path":["repository","pullRequest","commits"],"message":"Resource not accessible by integration"}]}'
+      echo "gh: Resource not accessible by integration" >&2; exit 1 ;; esac
     if [ -s "$FAKE/queue" ]; then
       read -r next < "$FAKE/queue"
       tail -n +2 "$FAKE/queue" > "$FAKE/queue.new"; mv "$FAKE/queue.new" "$FAKE/queue"
@@ -41,7 +59,12 @@ case "$1 $2" in
     for s in ${FAKE_THEN:-}; do echo "$s"; done > "$FAKE/queue" ;;
   "pr view") cat "$FAKE/prview.json" ;;
   "pr merge") printf '%s\n' "$*" >> "$FAKE/merge.log" ;;
-  "api repos/acme/webapp/actions/workflows") ;;
+  "api repos/acme/webapp/actions/workflows"*)   # FAKE_WF_FAIL: the HTTP status this read fails with
+    case ${FAKE_WF_FAIL:-} in
+      403) echo "gh: Resource not accessible by personal access token (HTTP 403)" >&2; exit 1 ;;
+      ?*) echo "gh: HTTP $FAKE_WF_FAIL: Bad Gateway (https://api.github.com/repos/acme/webapp/actions/workflows)" >&2; exit 1 ;;
+    esac ;;
+  "repo view") echo acme/webapp ;;
   *) echo "fake gh: unexpected: $*" >&2; exit 9 ;;
 esac
 EOF
@@ -113,12 +136,16 @@ def receipt(at, sha=HEAD):   # the plain comment of a review that found nothing
             "body": "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Nice work!\n\n"
                     "**Reviewed commit:** `%s`\n" % sha[:10]}
 
-def page(comments, threads=(), committed="2026-10-20T09:50:00Z"):
-    pr = {"number": 42, "url": URL, "state": "OPEN", "isDraft": False, "createdAt": "2026-10-20T09:55:00Z",
-          "headRefName": "fix/session-timeout", "headRefOid": HEAD, "ready": {"nodes": []}, "forced": {"nodes": []},
-          "commits": {"nodes": [{"commit": {"oid": HEAD, "committedDate": committed, "statusCheckRollup": None}}]},
+def page(comments, threads=(), committed="2026-10-20T09:50:00Z", **pr_fields):
+    pr = {"number": 42, "url": URL, "title": "Fix session timeout", "state": "OPEN", "isDraft": False,
+          "createdAt": "2026-10-20T09:55:00Z", "updatedAt": "2026-10-20T10:14:00Z", "mergedAt": None, "closedAt": None,
+          "headRefName": "fix/session-timeout", "headRefOid": HEAD, "baseRefName": "main", "author": {"login": "dev"},
+          "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+          "ready": {"nodes": []}, "forced": {"nodes": []},
+          "commits": {"nodes": [{"commit": {"id": "C_head", "oid": HEAD, "committedDate": committed, "statusCheckRollup": None}}]},
           "reviews": {"nodes": []}, "reviewThreads": {"nodes": list(threads)},
           "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": comments}}
+    pr.update(pr_fields)
     return {"data": {"repository": {"pullRequest": pr}}}
 
 FAILED = summary("failed", "2026-10-20T10:03:19.112779Z", True)   # failed, yet the flags say findings
@@ -149,6 +176,15 @@ snaps = {
     # findings on an older commit; Codex then reviewed HEAD clean, or flagged findings but posted none
     "comment-older-clean": page([summary("completed", DONE, False), finding_comment("2026-10-20T09:57:00Z", OLD)]),
     "comment-older-open": page([summary("completed", DONE, True), finding_comment("2026-10-20T09:57:00Z", OLD)]),
+    # the header line: a draft, a merged PR (GitHub still says CONFLICTING, which means nothing then),
+    # a conflict, mergeability not computed yet, and a title past 60 characters
+    "hdr-draft": page([summary("completed", DONE, False)], isDraft=True, mergeStateStatus="DRAFT", reviewDecision="REVIEW_REQUIRED"),
+    "hdr-merged": page([summary("completed", DONE, False)], state="MERGED", mergedAt="2026-10-21T14:02:09Z",
+                       closedAt="2026-10-21T14:02:09Z", mergeable="CONFLICTING", mergeStateStatus="DIRTY"),
+    "hdr-conflict": page([summary("completed", DONE, False)], mergeable="CONFLICTING", mergeStateStatus="DIRTY",
+                         reviewDecision="CHANGES_REQUESTED"),
+    "hdr-unknown": page([summary("completed", DONE, False)], mergeable="UNKNOWN", mergeStateStatus="UNKNOWN", reviewDecision=None,
+                        title="Rework the session store so that refresh tokens expire on logout and on idle"),
 }
 for name, snap in snaps.items():
     json.dump(snap, open(os.path.join(sys.argv[1], "snap", name + ".json"), "w"))
@@ -157,6 +193,156 @@ json.dump({"number": 42, "title": "Fix session timeout", "state": "OPEN", "isDra
            "autoMergeRequest": None}, open(os.path.join(sys.argv[1], "prview.json"), "w"))
 PY
 python3 -I "$T/snap.py" "$FAKE" || { echo "could not write the snapshots"; exit 1; }
+
+# A small GitHub for `prbots list`: it answers the batched queries from $FAKE/db.json. It knows
+# three shapes: named PRs (aliases p0, p1, …), a search page, and the next page of one PR's
+# threads (t0, …) or checks (c0, …). FAKE_PAGE sets its page size, so a few threads make pages.
+# FAKE_NESTED_NOT_FOUND=1: a NOT_FOUND inside the first named PR's data. FAKE_DROP_PAGES=1: next
+# pages come back null.
+cat > "$FAKE/list-gh.py" <<'PY'
+import json, os, re, sys
+FAKE = os.environ["FAKE"]
+db = json.load(open(os.path.join(FAKE, "db.json")))
+PAGE = int(os.environ.get("FAKE_PAGE", "100"))
+args, v = sys.argv[3:], {}
+for flag, kv in zip(args[::2], args[1::2]):
+    if flag in ("-f", "-F"):
+        k, _, val = kv.partition("=")
+        v[k] = val
+q = v["query"]
+prs = {(p["repo"].lower(), p["number"]): p for p in db["prs"]}
+repos = {p["repo"].lower() for p in db["prs"]}
+pr_id = lambda p: "PR_%s_%d" % (p["repo"].replace("/", "_"), p["number"])
+commit_id = lambda p: "C_" + p["head"]
+
+def window(items, size, after):
+    start = int(after.split(":")[1]) if after else 0
+    more = start + size < len(items)
+    return items[start:start + size], {"hasNextPage": more, "endCursor": "cur:%d" % (start + size) if more else None}
+
+def threads(p, after=None):
+    nodes, info = window([{"isResolved": r} for r in p["threads"]], PAGE, after)
+    return {"totalCount": len(p["threads"]), "pageInfo": info, "nodes": nodes}
+
+def checks(p, after=None):
+    nodes, info = window(p["checks"], PAGE, after)
+    return {"pageInfo": info, "nodes": nodes}
+
+def node(p):
+    rollup = {"contexts": checks(p)} if p["checks"] else None   # GitHub says null when a commit has no checks
+    return {"id": pr_id(p), "number": p["number"], "url": "https://github.com/%s/pull/%d" % (p["repo"], p["number"]),
+            "title": p["title"], "state": p["state"], "isDraft": p.get("draft", False),
+            "createdAt": p["updated"], "updatedAt": p["updated"], "mergedAt": p.get("mergedAt"), "closedAt": p.get("closedAt"),
+            "headRefName": "topic", "headRefOid": p["head"], "baseRefName": "main",
+            "mergeable": p["mergeable"], "mergeStateStatus": p["mergeState"], "reviewDecision": p.get("review"),
+            "author": {"login": p["author"]}, "repository": {"nameWithOwner": p["repo"]},
+            "commits": {"nodes": [{"commit": {"id": commit_id(p), "oid": p["head"], "statusCheckRollup": rollup}}]},
+            "reviewThreads": threads(p)}
+
+data, errors = {}, []
+if "search(" in q:
+    s = v["q"]
+    open(os.path.join(FAKE, "search.log"), "a").write(s + "\n")
+    want = [r.lower() for r in re.findall(r"repo:(\S+)", s)]
+    state = next((w for w in ("open", "closed", "merged") if "is:" + w in s.split()), "all")
+    author = (re.findall(r"author:(\S+)", s) or [None])[0]
+    author = db["viewer"] if author == "@me" else author
+    ok = {"open": ("OPEN",), "closed": ("CLOSED", "MERGED"), "merged": ("MERGED",), "all": ("OPEN", "CLOSED", "MERGED")}[state]
+    hits = sorted((p for p in db["prs"] if p["repo"].lower() in want and p["state"] in ok and author in (None, p["author"])),
+                  key=lambda p: p["updated"], reverse=True)
+    nodes, info = window(hits, int(v["n"]), v.get("c"))
+    data["search"] = {"issueCount": len(hits), "pageInfo": info, "nodes": [node(p) for p in nodes]}
+for alias, owner, name, num in re.findall(r'(p\d+): repository\(owner:"([^"]+)",name:"([^"]+)"\)\{pullRequest\(number:(\d+)\)', q):
+    key = ((owner + "/" + name).lower(), int(num))
+    if key[0] not in repos:
+        data[alias] = None
+        errors.append({"type": "NOT_FOUND", "path": [alias], "message": "Could not resolve to a Repository with the name '%s/%s'." % (owner, name)})
+    elif key not in prs:
+        data[alias] = {"pullRequest": None}
+        errors.append({"type": "NOT_FOUND", "path": [alias, "pullRequest"], "message": "Could not resolve to a PullRequest with the number of %s." % num})
+    else:
+        data[alias] = {"pullRequest": node(prs[key])}
+        if alias == "p0" and os.environ.get("FAKE_NESTED_NOT_FOUND"):
+            data[alias]["pullRequest"]["commits"] = None
+            errors.append({"type": "NOT_FOUND", "path": [alias, "pullRequest", "commits"], "message": "Could not resolve to a node."})
+by_id = {pr_id(p): p for p in db["prs"]}
+by_commit = {commit_id(p): p for p in db["prs"]}
+drop = bool(os.environ.get("FAKE_DROP_PAGES"))
+for alias, nid, after in re.findall(r'(t\d+): node\(id:"([^"]+)"\)\{\.\.\.on PullRequest\{reviewThreads\(first:\d+,after:"([^"]+)"\)', q):
+    t = threads(by_id[nid], after)
+    data[alias] = None if drop else {"reviewThreads": {"pageInfo": t["pageInfo"], "nodes": t["nodes"]}}
+for alias, cid, after in re.findall(r'(c\d+): node\(id:"([^"]+)"\)\{\.\.\.on Commit\{statusCheckRollup\{contexts\(first:\d+,after:"([^"]+)"\)', q):
+    data[alias] = None if drop else {"statusCheckRollup": {"contexts": checks(by_commit[cid], after)}}
+if not data:
+    sys.stderr.write("fake gh: a query it does not know: %s\n" % q[:200])
+    sys.exit(9)
+if os.environ.get("FAKE_NO_ACTIONS") and "workflowRun" in q:   # a token that may not read Actions
+    errors.append({"type": "FORBIDDEN", "path": [next(iter(data)), "workflowRun"], "message": "Resource not accessible by integration"})
+answer = {"data": data}
+if errors:
+    answer["errors"] = errors
+print(json.dumps(answer))
+if errors:   # like gh: the answer on stdout, the messages on stderr, exit 1
+    sys.stderr.write("gh: " + "\n".join(e["message"] for e in errors) + "\n")
+    sys.exit(1)
+PY
+
+# The database: dates count back from now, so "3h ago" stays 3h ago. Check runs are named as GitHub
+# names them, and get a databaseId that grows in the order they are written here. test on #42 ran
+# twice for one event, and the later, passing run is the one that counts; on #44 a queued rerun of
+# test replaces a passing run. #10 has 12 threads and 12 checks: at one a page, 11 are read.
+cat > "$T/db.py" <<'PY'
+import datetime, itertools, json, os, sys
+now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+ago = lambda **kw: (now - datetime.timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+ids = itertools.count(1000)
+def run(name, conclusion, started, status="COMPLETED", workflow="CI", event="pull_request"):
+    return {"__typename": "CheckRun", "databaseId": next(ids), "name": name, "status": status,
+            "conclusion": conclusion if status == "COMPLETED" else None,
+            "startedAt": started, "checkSuite": {"workflowRun": {"event": event, "workflow": {"name": workflow}}}}
+def status(context, state):
+    return {"__typename": "StatusContext", "context": context, "state": state, "createdAt": ago(hours=1)}
+prs = [
+    {"repo": "acme/webapp", "number": 42, "title": "Fix session timeout", "state": "OPEN", "author": "dev", "updated": ago(hours=3),
+     "head": "56d1b7b" + "1" * 33, "mergeable": "MERGEABLE", "mergeState": "CLEAN", "review": "APPROVED",
+     "checks": [run("test", "FAILURE", ago(hours=5)), run("build", "SUCCESS", ago(hours=4)), run("test", "SUCCESS", ago(hours=4)),
+                run("triage", "SKIPPED", ago(hours=4), workflow="PR Triaging", event="pull_request_target")],
+     "threads": [True, False, True, True, True, True, False]},
+    {"repo": "acme/webapp", "number": 43, "title": "Add retries with backoff to the upload worker and its queue", "state": "OPEN",
+     "draft": True, "author": "other", "updated": ago(days=2, minutes=5), "head": "a1b2c3d" + "2" * 33,
+     "mergeable": "MERGEABLE", "mergeState": "BLOCKED", "review": "REVIEW_REQUIRED",
+     "checks": [run("lint", "FAILURE", ago(days=2)), run("e2e", "TIMED_OUT", ago(days=2)), run("unit", "CANCELLED", ago(days=2)),
+                run("build", None, ago(days=2), status="IN_PROGRESS")],
+     "threads": []},
+    {"repo": "acme/webapp", "number": 44, "title": "Bump the HTTP client", "state": "OPEN", "author": "dev", "updated": ago(minutes=20),
+     "head": "9f8e7d6" + "3" * 33, "mergeable": "CONFLICTING", "mergeState": "DIRTY", "review": "CHANGES_REQUESTED",
+     "checks": [run("build", "SUCCESS", ago(minutes=30)), run("test", "SUCCESS", ago(minutes=30)), run("test", None, None, status="QUEUED"),
+                status("ci/deploy-preview", "PENDING"), status("license/cla", "SUCCESS")],
+     "threads": [False]},
+    {"repo": "acme/webapp", "number": 45, "title": "Drop the legacy login page", "state": "OPEN", "author": "dev", "updated": ago(minutes=5),
+     "head": "0a0b0c0" + "4" * 33, "mergeable": "UNKNOWN", "mergeState": "UNKNOWN", "review": None, "checks": [], "threads": []},
+    {"repo": "acme/api", "number": 7, "title": "Remove the v1 endpoints", "state": "MERGED", "author": "dev", "updated": ago(days=4, hours=1),
+     "mergedAt": ago(days=4, hours=1), "closedAt": ago(days=4, hours=1), "head": "1a2b3c4" + "5" * 33,
+     "mergeable": "CONFLICTING", "mergeState": "DIRTY", "review": "APPROVED",
+     "checks": [run("build", "SUCCESS", ago(days=4, hours=2)), run("test", "SUCCESS", ago(days=4, hours=2))], "threads": [True]},
+    {"repo": "acme/api", "number": 8, "title": "Try a new cache", "state": "CLOSED", "author": "other", "updated": ago(days=9),
+     "closedAt": ago(days=9), "head": "2b3c4d5" + "6" * 33, "mergeable": "MERGEABLE", "mergeState": "UNKNOWN", "review": None,
+     "checks": [], "threads": []},
+    {"repo": "acme/api", "number": 9, "title": "Add rate limits to the public API", "state": "OPEN", "author": "dev", "updated": ago(hours=30),
+     "head": "3c4d5e6" + "7" * 33, "mergeable": "MERGEABLE", "mergeState": "BLOCKED", "review": "REVIEW_REQUIRED",
+     "checks": [run(n, "SUCCESS", ago(hours=31)) for n in ("build", "lint", "test")] + [run("deploy", "FAILURE", ago(hours=31)),
+                run("docs", "SUCCESS", ago(hours=31))],
+     "threads": [False, False]},
+    {"repo": "acme/api", "number": 10, "title": "Split the monolith", "state": "CLOSED", "author": "other", "updated": ago(days=20),
+     "closedAt": ago(days=20), "head": "4d5e6f7" + "8" * 33, "mergeable": "MERGEABLE", "mergeState": "UNKNOWN", "review": None,
+     "checks": [run("job%02d" % n, "SUCCESS", ago(days=21)) for n in range(11)] + [run("job11", "FAILURE", ago(days=21))],
+     "threads": [True] * 11 + [False]},
+]
+json.dump({"viewer": "dev", "prs": prs}, open(os.path.join(sys.argv[1], "db.json"), "w"))
+PY
+python3 -I "$T/db.py" "$FAKE" || { echo "could not write the PR database"; exit 1; }
+calls() { if [ -e "$FAKE/calls.log" ]; then wc -l < "$FAKE/calls.log" | tr -d ' '; else echo 0; fi; }
+fresh() { rm -f "$FAKE/calls.log" "$FAKE/search.log"; }
 
 # (a) Codex hit its usage limit on HEAD: that is a failed review, not findings
 use failed; run 42 -R acme/webapp --need codex
@@ -269,6 +455,142 @@ use clean; land 42 -R acme/webapp --need codex --dry-run
 check "prland: the same PR passes once Codex completes clean (control)" '[ $rc -eq 0 ] && has "gate     CLEAN" && has "would run: gh pr merge" && [ ! -e "$FAKE/merge.log" ]'
 use comment-older-open; land 42 -R acme/webapp --need codex --dry-run
 check "prland: findings left open in an older plain comment do not pass the gate" '[ $rc -eq 1 ] && has "gate     FIX" && ! has "would run" && [ ! -e "$FAKE/merge.log" ]'
+
+# (f) status starts with one line of the PR's state; the rest of the digest is as before
+use clean; run 42 -R acme/webapp --need codex
+first=${out%%$'\n'*}
+want='PR #42 · Fix session timeout · acme/webapp · OPEN · HEAD 56d1b7b · fix/session-timeout → main · can merge · approved'
+check "header: number, title, state, head, branch and base, can merge, review decision" '[ "$first" = "$want" ]'
+check "header: the digest after it is unchanged" 'has "codex  ✓ clean @56d1b7b · PR opened" && has "verdict CLEAN"'
+run 42 -R acme/webapp --need codex --json
+q='.title == "Fix session timeout" and .base == "main" and .author == "dev" and .mergeable == "MERGEABLE"
+   and .merge_state == "CLEAN" and .review_decision == "APPROVED" and .merged_at == null and .verdict == "CLEAN"'
+check "header: --json carries the same facts, and the verdict as before" 'json "$q"'
+use hdr-draft; run 42 -R acme/webapp --need codex
+check "header: a draft" 'has "· OPEN (draft) · HEAD 56d1b7b" && has "→ main · no conflicts · needs review"'
+use hdr-merged; run 42 -R acme/webapp --need codex
+check "header: merged, with the time, and no stale conflict" \
+  'has "PR #42 · Fix session timeout · acme/webapp · MERGED 2026-10-21 14:02Z · HEAD 56d1b7b · fix/session-timeout → main · approved" && ! has conflicts'
+use hdr-conflict; run 42 -R acme/webapp --need codex
+check "header: a conflict and changes requested" 'has "→ main · conflicts · changes requested"'
+use hdr-unknown; run 42 -R acme/webapp --need codex
+check "header: mergeable unknown while GitHub computes it, and no review rule" \
+  'has "→ main · mergeable unknown · no review rule" && has "ask again in a few seconds"'
+check "header: a long title is cut to 60 characters with an ellipsis" 'has "PR #42 · Rework the session store so that refresh tokens expire on l… · acme/webapp"'
+use clean; run 42 43 -R acme/webapp --need codex
+check "status reads one PR: two is a usage error that points to list" '[ $rc -eq 3 ] && has "prbots list"'
+run 42 -R acme/webapp --mine
+check "status: list filters are a usage error" '[ $rc -eq 3 ] && has "are for prbots list"'
+
+# (g) a failed read is an error, never "no checks"
+use clean; FAKE_GH_FAIL=ratelimit run 42 -R acme/webapp --need codex,ci
+check "status, rate limited: exit 3, says so, prints no digest" '[ $rc -eq 3 ] && has "rate limit" && ! has "no checks" && ! has verdict'
+use clean; FAKE_GH_FAIL=ratelimit run 42 -R acme/webapp
+check "status, rate limited while reading the workflows: exit 3, the SAR is not dropped quietly" '[ $rc -eq 3 ] && has "rate limit" && ! has verdict'
+use clean; FAKE_WF_FAIL=502 run 42 -R acme/webapp
+check "status: any failed read of the workflows is exit 3, not a gate without the SAR" '[ $rc -eq 3 ] && has "could not read acme/webapp'"'"'s workflows" && ! has verdict'
+use clean; FAKE_WF_FAIL=403 FAKE_NO_ACTIONS=1 run 42 -R acme/webapp --json
+check "status: a token that may not read Actions keeps the old default, codex and ci" '[ $rc -eq 0 ] && json ".need == [\"codex\", \"ci\"] and .verdict == \"CLEAN\""'
+use clean; FAKE_NO_ACTIONS=1 run wait 42 -R acme/webapp --need codex,ci --timeout 5s --interval 1
+check "wait: a token that may not read Actions still gets a verdict" '[ $rc -eq 0 ] && has "verdict CLEAN"'
+use clean; FAKE_NO_ACTIONS=1 land 42 -R acme/webapp --need codex --dry-run
+check "prland: a token that may not read Actions still passes the gate" '[ $rc -eq 0 ] && has "gate     CLEAN"'
+FAKE_NO_ACTIONS=1 run list 42 -R acme/webapp
+check "list: a token that may not read Actions is a failed read, with the reason" '[ $rc -eq 3 ] && has "Resource not accessible" && ! has "acme/webapp#42 "'
+use clean; FAKE_GH_FAIL=network run wait 42 -R acme/webapp --need codex --timeout 5s --interval 1
+check "wait, no answer from GitHub: exit 3 at once" '[ $rc -eq 3 ] && [ $took -lt 4 ] && has "GitHub read failed"'
+
+# (h) prbots list: named PRs, in one call
+fresh; run list 42 43 44 45 -R acme/webapp
+check "list: four named PRs, one GraphQL call, exit 0" '[ $rc -eq 0 ] && [ "$(calls)" = 1 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 5 ]'
+row() { printf '%s\n' "$out" | grep "^$1 " | tr -s ' '; }
+check "list: an open PR that can merge; an older failed run of a check that passed later does not count" \
+  '[ "$(row acme/webapp#42)" = "acme/webapp#42 open 56d1b7b ✓ 3 passed 2 unresolved approved can merge 3h ago Fix session timeout" ]'
+check "list: a draft with failing checks: two names, how many more, the pending count; the long title cut" \
+  '[ "$(row acme/webapp#43)" = "acme/webapp#43 draft a1b2c3d ✗ e2e, lint +1 more · 1 pending 0 unresolved needs review no conflicts, blocked 2d ago Add retries with backoff to the upload worker and…" ]'
+check "list: a conflict with pending checks and a status context" \
+  '[ "$(row acme/webapp#44)" = "acme/webapp#44 open 9f8e7d6 … 2/4 pending 1 unresolved changes requested conflicts 20m ago Bump the HTTP client" ]'
+check "list: mergeable unknown, no checks, no review rule" \
+  '[ "$(row acme/webapp#45)" = "acme/webapp#45 open 0a0b0c0 no checks 0 unresolved no review rule mergeable unknown 5m ago Drop the legacy login page" ]'
+want='4 PRs · 3 open, 1 draft · checks: 1 passing, 1 failing, 1 pending, 1 without checks · 1 conflicting, 1 mergeable unknown · 3 unresolved threads'
+check "list: the totals line" 'has "$want"'
+run list 42 43 44 45 -R acme/webapp --json
+q='(.prs | map(.number)) == [42, 43, 44, 45] and .missing == [] and .graphql_calls == 1 and .listing == null
+   and (.prs[0] | .checks == {"total": 3, "passed": 3, "failing": [], "pending": [], "read": 4, "complete": true}
+                  and .threads == {"total": 7, "unresolved": 2, "complete": true} and .head == "56d1b7b" + ("1" * 33))
+   and (.prs[1] | .draft and .checks.failing == ["e2e", "lint", "unit"] and .checks.pending == ["build"])
+   and (.prs[3] | .mergeable == "UNKNOWN" and .review_decision == null)
+   and .totals.prs == 4 and .totals.conflicts == 1 and .totals.mergeable_unknown == 1 and .totals.unresolved_threads == 3'
+check "list --json: rows, totals and the call count" 'json "$q"'
+
+# two repos, a merged and a closed PR, in one call
+fresh; run list https://github.com/acme/webapp/pull/42 https://github.com/acme/api/pull/7 https://github.com/acme/api/pull/8
+check "list: PR URLs from two repos in one GraphQL call" '[ $rc -eq 0 ] && [ "$(calls)" = 1 ] && has "acme/webapp#42 " && has "acme/api#7 "'
+check "list: merged and closed PRs show no merge state (GitHub's CONFLICTING is stale)" \
+  '[ "$(row acme/api#7)" = "acme/api#7 merged 1a2b3c4 ✓ 2 passed 0 unresolved approved - 4d ago Remove the v1 endpoints" ] && row acme/api#8 | grep -q "^acme/api#8 closed 2b3c4d5 no checks .* - 9d ago Try a new cache$"'
+
+# a PR or a repo that does not exist
+run list 42 999 -R acme/webapp
+check "list: a missing PR is named, the rest are printed, exit 1" \
+  '[ $rc -eq 1 ] && has "acme/webapp#999  not found: no such pull request" && has "acme/webapp#42 " && has "1 PR · 1 open" && has "1 not found"'
+run list https://github.com/acme/nothing/pull/1 https://github.com/acme/api/pull/7 --json
+q='.missing == [{"repo": "acme/nothing", "number": 1, "why": "no such repository, or no access to it"}] and (.prs | map(.number)) == [7]'
+check "list --json: a missing repo is in .missing, exit 1" '[ $rc -eq 1 ] && json "$q"'
+
+# pages: 7 threads and 5 checks, 3 a page; a failing check and an unresolved thread on later pages
+fresh; FAKE_PAGE=3 run list https://github.com/acme/webapp/pull/42 https://github.com/acme/api/pull/9 --json
+q='(.prs[0] | .threads == {"total": 7, "unresolved": 2, "complete": true} and .checks.total == 3 and .checks.complete)
+   and (.prs[1] | .checks.total == 5 and .checks.failing == ["deploy"] and .threads.unresolved == 2) and .graphql_calls == 3'
+check "list: every page of threads and checks is read, in two more calls for both PRs" '[ $rc -eq 0 ] && [ "$(calls)" = 3 ] && json "$q"'
+fresh; FAKE_PAGE=3 run list https://github.com/acme/api/pull/9
+check "list: a failing check on the second page counts" '[ "$(calls)" = 2 ] && row acme/api#9 | grep -q "✗ deploy 2 unresolved"'
+run list 44 -R acme/webapp --json
+check "list: a queued rerun replaces the passing run before it: pending, not passed" \
+  'json ".prs[0].checks | .total == 4 and .pending == [\"ci/deploy-preview\", \"test\"] and .passed == 2"'
+
+# 10 rounds of pages, one item a page: the 12th thread and check are never read
+fresh; FAKE_PAGE=1 run list https://github.com/acme/api/pull/10
+check "list: past the last round, checks are not passed and threads are a minimum" \
+  '[ $rc -eq 0 ] && [ "$(calls)" = 11 ] && row acme/api#10 | grep -q "? 11 read, none failing · more not read 0+ unresolved" && has "checks: 1 not all read · 0+ unresolved threads"'
+FAKE_PAGE=1 run list https://github.com/acme/api/pull/10 --json
+q='.prs[0] | .checks.complete == false and .checks.read == 11 and .threads == {"total": 12, "unresolved": 0, "complete": false}'
+check "list --json: complete false on both" 'json "$q" && json ".totals.checks_passed == 0 and .totals.checks_partial == 1 and .totals.threads_partial == 1"'
+
+# a page asked for that does not come, and a NOT_FOUND inside a PR's data, are failed reads
+FAKE_PAGE=3 FAKE_DROP_PAGES=1 run list https://github.com/acme/api/pull/9
+check "list: a next page that does not come: exit 3, no row" '[ $rc -eq 3 ] && has "no next page of checks for https://github.com/acme/api/pull/9" && ! has "acme/api#9 "'
+FAKE_NESTED_NOT_FOUND=1 run list 42 43 -R acme/webapp
+check "list: a NOT_FOUND inside a PR is not a missing PR: exit 3" '[ $rc -eq 3 ] && has "Could not resolve to a node" && ! has "no checks"'
+
+# the rate limit and a lost answer are errors, never "no checks" or "closed"
+FAKE_GH_FAIL=ratelimit run list 42 43 -R acme/webapp
+check "list, rate limited: exit 3 and says so; no rows" '[ $rc -eq 3 ] && has "rate limit" && ! has "acme/webapp#42" && ! has "no checks" && ! has closed'
+FAKE_GH_FAIL=network run list -R acme/webapp --json
+check "list, no answer: exit 3, no JSON" '[ $rc -eq 3 ] && has "GitHub read failed" && ! has "\"prs\""'
+
+# -R listings: GitHub search, one call for both repos, newest update first
+fresh; run list -R acme/webapp -R acme/api
+check "list -R: open PRs of both repos, newest update first, one call" \
+  '[ $rc -eq 0 ] && [ "$(calls)" = 1 ] && [ "$(printf "%s\n" "$out" | cut -d" " -f1 | tr "\n" " ")" = "acme/webapp#45 acme/webapp#44 acme/webapp#42 acme/api#9 acme/webapp#43 5 " ]'
+check "list -R: one search for both repos" 'grep -qx "repo:acme/api repo:acme/webapp is:pr is:open sort:updated-desc" "$FAKE/search.log"'
+fresh; run list -R acme/webapp --mine --limit 2
+check "list --mine --limit 2: two of your three, and says how many matched" \
+  '[ $rc -eq 0 ] && has "acme/webapp#45 " && has "acme/webapp#44 " && ! has "acme/webapp#42 " && has "showing 2 of 3 matched, raise --limit"'
+check "list --mine: searches author:@me" 'grep -q "author:@me" "$FAKE/search.log"'
+run list -R acme/api --state merged
+check "list --state merged" 'has "acme/api#7 " && ! has "acme/api#9 " && has "1 PR · 1 merged"'
+run list -R acme/api --author nobody
+check "list: nothing matches: 0 PRs and the search it ran" '[ $rc -eq 0 ] && has "0 PRs · searched: repo:acme/api is:pr is:open author:nobody sort:updated-desc"'
+run list 7 -R acme/api -R acme/webapp
+check "list: bare numbers with two -R repos is a usage error" '[ $rc -eq 3 ] && has "by URL"'
+run list 7 -R acme/api --state merged
+check "list: filters with only named PRs is a usage error" '[ $rc -eq 3 ] && has "shape a -R listing"'
+run list -R acme/api --state bogus
+check "list: a bad --state is a usage error" '[ $rc -eq 3 ]'
+run list -R 'acme/api is:closed'
+check "list: a repo that is not owner/repo is a usage error" '[ $rc -eq 3 ] && has "not owner/repo"'
+run list 42 -R acme/webapp --need codex
+check "list: a status or wait flag is a usage error, not ignored" '[ $rc -eq 3 ] && has "--need is for prbots status and wait"'
 
 echo "$pass passed, $fail failed"
 rm -rf "$T"
