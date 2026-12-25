@@ -25,19 +25,36 @@ A source that is a symlink is an author checkout (`ln -s <working clone> ~/.loca
 2. It links each `skills/<name>/` that has a `SKILL.md` to `~/.claude/skills/<name>`.
 3. It links each executable in `skills/<name>/bin/` and in the source's own `bin/` into `~/.local/bin/`.
 4. It removes each link that points into a source but that this run did not place, for example a deleted or renamed skill.
+5. If `~/.config/skillsync/codex.allow` exists, it links the skills named there into `~/.codex/skills`. If `agents.allow` exists, it links the skills named there into `~/.agents/skills` and `~/.gemini/config/skills`. Then it removes its links in those folders that the file no longer names.
 
-`skillsync link` does steps 2 to 4 only. `skillsync -q` prints errors only, for cron.
+`skillsync link` does steps 2 to 5 only. `skillsync -q` prints errors only, for cron.
+
+### Other agents
+
+Claude Code gets every skill. Codex and Antigravity get only the skills that an allow file names (one name per line, `#` starts a comment). The reason is cost: each skill's description loads at the start of every session.
+
+The folders come from what each agent reads. Checked on 2026-12-25:
+
+| Agent | Version | Reads skills from |
+|-------|---------|-------------------|
+| Codex | codex-cli 0.180.0 | `~/.codex/skills` and `~/.agents/skills` |
+| Antigravity (`agy`) | 1.6.4 | `~/.gemini/config/skills` and `~/.agents/skills` (since 1.5.16). If a name is in both, the `~/.gemini` copy wins |
+
+So a skill in `agents.allow` reaches Codex too. `codex.allow` is for skills that Antigravity does not need.
 
 ### Safety rules
 
 - It never replaces a real file or directory. A skill that you made by hand in `~/.claude/skills/` stays.
-- In `~/.local/bin/`, it never replaces a symlink that points somewhere else.
+- Outside `~/.claude/skills/`, it never replaces a symlink that points somewhere else. That covers `~/.local/bin/` and the Codex and Antigravity folders, where other tools install their own skills.
 - It never links a command that would shadow another command on `PATH`.
 - If two sources have a skill or a command with the same name, the first source in name order wins, and skillsync reports the clash.
-- It removes only links that point into its own sources.
-- It does not link the names listed in `~/.config/skillsync/exclude` (one name per line) on that machine.
+- It removes only links that point into its own sources. A link that goes back out of them through `..` does not count as its own.
+- It does not link the names listed in `~/.config/skillsync/exclude` (one name per line) on that machine, for any agent.
+- If a Codex or Antigravity folder has no allow file, skillsync does not touch it, and does not create it.
+- If a folder is the same as one that the run already filled (for example, `~/.agents/skills` is a symlink to `~/.claude/skills`), skillsync skips it. Otherwise the prune for the allow file removes the Claude links.
+- If a name in an allow file matches no skill, skillsync warns, even with `-q`. That is a config error.
 
-skillsync must run on bash 3.2. Under cron's minimal `PATH` on macOS, `env bash` finds Apple's `/bin/bash`, which is 3.2. `tests/skillsync.sh` checks the rules above in a sandbox. It sets `SKILLSYNC_HOME`, `CLAUDE_SKILLS_DIR` and `SKILLSYNC_BIN_DIR` to temporary directories.
+skillsync must run on bash 3.2. Under cron's minimal `PATH` on macOS, `env bash` finds Apple's `/bin/bash`, which is 3.2. `tests/skillsync.sh` checks the rules above in a sandbox. It sets `HOME`, `SKILLSYNC_HOME`, `CLAUDE_SKILLS_DIR`, `SKILLSYNC_BIN_DIR`, `CODEX_SKILLS_DIR`, `AGENTS_SKILLS_DIR` and `GEMINI_SKILLS_DIR` to temporary directories. `SKILLSYNC_CONFIG_DIR` moves the folder that holds `exclude` and the allow files.
 
 ## Why this design
 

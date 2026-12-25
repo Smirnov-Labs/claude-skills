@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Sandbox test for skillsync: every path is redirected under a temp dir, so it
-# never touches your real ~/.claude/skills or ~/.local/bin.
+# Sandbox test for skillsync: every path, HOME included, is redirected under a
+# temp dir, so it never touches your real ~/.claude/skills, ~/.local/bin or the
+# Codex and Antigravity skill folders.
 #   tests/skillsync.sh                 test this checkout's bin/skillsync
 #   TOOL=/path/to/skillsync tests/...  test another copy
 set -uo pipefail
 TOOL=${TOOL:-$(cd "$(dirname "$0")/.." && pwd)/bin/skillsync}
 T=$(mktemp -d /tmp/skillsync-sandbox.XXXXXX)
+mkdir -p "$T/home"; export HOME=$T/home
+unset SKILLSYNC_CONFIG_DIR
+# GIT_DIR, GIT_INDEX_FILE and the rest (set inside a git hook, say) would point the fixture commits at another repo,
+# and an outside global config or template could run its hooks on them
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars) GIT_CONFIG_GLOBAL GIT_TEMPLATE_DIR
+export GIT_CONFIG_NOSYSTEM=1
 export SKILLSYNC_HOME=$T/src CLAUDE_SKILLS_DIR=$T/skills SKILLSYNC_BIN_DIR=$T/bin XDG_CONFIG_HOME=$T/cfg
+export CODEX_SKILLS_DIR=$T/codex AGENTS_SKILLS_DIR=$T/agents GEMINI_SKILLS_DIR=$T/gemini
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; echo "     output was: $out"; fi; }
@@ -87,5 +96,51 @@ check "list shows checkout marker" 'echo "$out" | grep -q "^dev .*\[checkout"'
 rm -rf "$SKILLSYNC_HOME/private"; run link
 check "removing a source prunes its skills" '[ ! -L $T/skills/gamma ]'
 check "other links survive" '[ -L $T/skills/alpha ] && [ -L $T/skills/zeta ] && [ -L $T/bin/othertool ] && [ "$(readlink $T/bin/foreigncmd)" = /usr/bin/true ]'
+
+echo "== allow files for Codex and Antigravity"
+mkskill "$D" orca-linear; mkskill "$D" orchestration      # names that other tools use for their own skills
+mkdir -p "$T/agents/orca-linear"                          # a real skill folder that another tool installed
+ln -s "$T/elsewhere/alpha" "$T/agents/orchestration"      # someone else's link
+ln -s "$SKILLSYNC_HOME/public/skills/alpha" "$T/agents/alpha"   # an old skillsync link
+run link
+check "no allow file: Codex and Gemini folders not created" '[ ! -e $T/codex ] && [ ! -e $T/gemini ]'
+check "no allow file: agents folder untouched, old skillsync link too" '[ "$(ls $T/agents | tr "\n" " ")" = "alpha orca-linear orchestration " ] && [ -L $T/agents/alpha ]'
+printf '# Codex only\nepsilon\n\n' > "$T/cfg/skillsync/codex.allow"
+printf 'zeta   # shared\n  alpha\norca-linear\norchestration\nnosuchskill\nzeta\n' > "$T/cfg/skillsync/agents.allow"
+run link
+check "Codex gets only its list" '[ "$(ls $T/codex)" = epsilon ] && [ "$(readlink $T/codex/epsilon)" = "$SKILLSYNC_HOME/public/skills/epsilon" ]'
+check "agents gets only its list (comments, blanks, spaces ignored)" '[ "$(readlink $T/agents/zeta)" = "$SKILLSYNC_HOME/dev/skills/zeta" ] && [ "$(readlink $T/agents/alpha)" = "$SKILLSYNC_HOME/public/skills/alpha" ] && [ ! -e $T/agents/epsilon ]'
+check "Gemini gets the agents list" '[ "$(ls $T/gemini | tr "\n" " ")" = "alpha orca-linear orchestration zeta " ]'
+check "real folder and foreign link with allowed names left alone, and said" '[ -d $T/agents/orca-linear ] && [ ! -L $T/agents/orca-linear ] && [ "$(readlink $T/agents/orchestration)" = $T/elsewhere/alpha ] && echo "$out" | grep -q "orca-linear is a real file" && echo "$out" | grep -q "orchestration points at"'
+check "unknown name warned once" '[ "$(echo "$out" | grep -c nosuchskill)" -eq 1 ]'
+check "a name listed twice is not reported as a clash" '! echo "$out" | grep -q "provided twice"'
+check "Claude still gets every skill" '[ -L $T/skills/alpha ] && [ -L $T/skills/epsilon ] && [ -L $T/skills/zeta ] && [ -L $T/skills/orca-linear ]'
+run link
+check "idempotent: second run relinks and removes nothing" '! echo "$out" | grep -qE "relinking|removed"'
+run -q
+check "-q shows only the unknown name" '[ "$(echo "$out" | grep -c .)" -eq 1 ] && echo "$out" | grep -q nosuchskill'
+printf 'zeta\n' > "$T/cfg/skillsync/agents.allow"; run link
+check "names dropped from the list: only skillsync links pruned" '[ ! -L $T/agents/alpha ] && [ ! -L $T/gemini/alpha ] && [ ! -L $T/gemini/orca-linear ] && [ -L $T/agents/zeta ] && [ -L $T/gemini/zeta ] && [ -d $T/agents/orca-linear ] && [ "$(readlink $T/agents/orchestration)" = $T/elsewhere/alpha ] && echo "$out" | grep -q "removed stale alpha from $T/agents"'
+check "Claude keeps the dropped names" '[ -L $T/skills/alpha ] && [ -L $T/skills/orca-linear ]'
+git -C "$P" rm -rq skills/epsilon; commit "$P" "drop epsilon"; run
+check "skill gone from the sources: its Codex link pruned, the name warns" '[ -d $T/codex ] && [ ! -L $T/codex/epsilon ] && echo "$out" | grep -q "no skill named epsilon"'
+echo zeta > "$T/cfg/skillsync/exclude"; run link
+check "an excluded name is linked nowhere, and is not called unknown" '[ ! -L $T/agents/zeta ] && [ ! -L $T/gemini/zeta ] && [ ! -L $T/skills/zeta ] && ! echo "$out" | grep -q "no skill named zeta"'
+rm -f "$T/cfg/skillsync/exclude"; run link
+rm "$T/gemini/zeta"; ln -s "$SKILLSYNC_HOME/../elsewhere/alpha" "$T/gemini/zeta"   # starts with the source path, then leaves it
+ln -s "$SKILLSYNC_HOME/../elsewhere/alpha" "$T/gemini/escape"
+run link
+check "a link that leaves the sources through .. is neither replaced nor pruned" '[ "$(readlink $T/gemini/zeta)" = "$SKILLSYNC_HOME/../elsewhere/alpha" ] && [ -L $T/gemini/escape ] && echo "$out" | grep -q "gemini/zeta points at"'
+rm "$T/gemini/zeta" "$T/gemini/escape"; run link
+ln -s "$T/skills" "$T/claude-alias"
+out=$(AGENTS_SKILLS_DIR=$T/claude-alias "$TOOL" link 2>&1)
+check "an agents folder that is the Claude folder is skipped; Claude keeps every skill" '[ -L $T/skills/alpha ] && [ -L $T/skills/orca-linear ] && [ -L $T/skills/zeta ] && echo "$out" | grep -q "claude-alias is the same folder"'
+out=$(AGENTS_SKILLS_DIR=/$T/skills "$TOOL" link 2>&1)
+check "the Claude folder spelled another way (//) is skipped too" '[ -L $T/skills/alpha ] && [ -L $T/skills/orca-linear ] && echo "$out" | grep -q "is the same folder"'
+out=$(unset CODEX_SKILLS_DIR AGENTS_SKILLS_DIR GEMINI_SKILLS_DIR; "$TOOL" link 2>&1)
+check "default folders are under HOME" '[ -d $HOME/.codex/skills ] && [ -L $HOME/.agents/skills/zeta ] && [ -L $HOME/.gemini/config/skills/zeta ]'
+mkdir -p "$T/cfg2"; echo alpha > "$T/cfg2/codex.allow"
+out=$(SKILLSYNC_CONFIG_DIR=$T/cfg2 "$TOOL" link 2>&1)
+check "SKILLSYNC_CONFIG_DIR moves the allow files; no agents.allow there leaves agents alone" '[ -L $T/codex/alpha ] && [ -L $T/agents/zeta ] && [ -L $T/gemini/zeta ]'
 
 echo; echo "passed $pass, failed $fail"; rm -rf "$T"; [ "$fail" -eq 0 ]
