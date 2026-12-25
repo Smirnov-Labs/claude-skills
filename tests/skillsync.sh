@@ -9,9 +9,10 @@ TOOL=${TOOL:-$(cd "$(dirname "$0")/.." && pwd)/bin/skillsync}
 T=$(mktemp -d /tmp/skillsync-sandbox.XXXXXX)
 mkdir -p "$T/home"; export HOME=$T/home
 unset SKILLSYNC_CONFIG_DIR
-# GIT_DIR, GIT_INDEX_FILE and the rest (set inside a git hook, say) would point the fixture commits at another repo
+# GIT_DIR, GIT_INDEX_FILE and the rest (set inside a git hook, say) would point the fixture commits at another repo,
+# and an outside global config or template could run its hooks on them
 # shellcheck disable=SC2046
-unset $(git rev-parse --local-env-vars)
+unset $(git rev-parse --local-env-vars) GIT_CONFIG_GLOBAL GIT_TEMPLATE_DIR
 export GIT_CONFIG_NOSYSTEM=1
 export SKILLSYNC_HOME=$T/src CLAUDE_SKILLS_DIR=$T/skills SKILLSYNC_BIN_DIR=$T/bin XDG_CONFIG_HOME=$T/cfg
 export CODEX_SKILLS_DIR=$T/codex AGENTS_SKILLS_DIR=$T/agents GEMINI_SKILLS_DIR=$T/gemini
