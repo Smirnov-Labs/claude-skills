@@ -263,7 +263,9 @@ run --what-to-test "Try the new export screen" --group "Internal Testers"
 check "--what-to-test runs ios-asc finish with the group and the text" '[ $rc -eq 0 ] && [ "$(logged "ios-asc finish .*--build 42 --version 1.2 --group Internal Testers")" -eq 1 ] && [ "$(logged "notes: Try the new export screen")" -eq 1 ]'
 FAKE_ASC_FINISH=5 run --what-to-test "x" --group "Internal Testers"
 check "when Apple is still processing it exits 5 with the command to run" '[ $rc -eq 5 ] && [[ $out == *"still processing it. Run: ios-asc finish --config $T/ship.env --app-id 1234567890"*"--group Internal\ Testers --what-to-test-file "* ]]'
-sleep 300 & gone=$!; kill "$gone"; wait "$gone" 2>/dev/null
+# A PID that has exited. Never kill a job just forked: until it resets its traps, the
+# child runs this script's TERM trap, and the EXIT trap then deletes $T.
+true & gone=$!; wait "$gone"
 FAKE_GONE_PID=$gone run
 check "a leftover that exits before the kill does not stop the release" '[ $rc -eq 0 ] && [[ $out == *"uploaded com.example.demo"* ]] && [ ! -L "$T/tmp/ios-xcodebuild.lock" ]'
 : > "$FAKE_LOG"
