@@ -168,8 +168,9 @@ trap 'rm -rf "$TMP"' EXIT
 GQL_CALLS=0
 
 # One GraphQL call, answer -> $1. A failed read (rate limit, auth, network) is an error, never an
-# empty answer. ALLOW_MISSING=1 ($2) lets NOT_FOUND through: a PR or repo the caller named that
-# does not exist, which `gh api graphql` reports beside the data of the rest (and exits 1).
+# empty answer. ALLOW_MISSING=1 ($2) lets one error through: NOT_FOUND for a repo or a PR the caller
+# named (path [pN] or [pN, pullRequest]), which `gh api graphql` reports beside the data of the rest
+# (and exits 1). Any other error, also a NOT_FOUND deeper in a PR's data, is a failed read.
 gql() {
   local out=$1 allow=$2 rc=0 msg; shift 2
   GQL_CALLS=$((GQL_CALLS + 1))
@@ -178,8 +179,10 @@ gql() {
     die "GitHub read failed (gh exit $rc): $(tr '\n' ' ' <"$TMP/gql.err" | cut -c1-300)"
   fi
   msg=$(jq -r --argjson allow "$allow" '
+    def named: .type == "NOT_FOUND" and (.path | type) == "array" and (.path[0] | type) == "string"
+      and (.path[0] | test("^p[0-9]+$")) and (.path | length == 1 or (length == 2 and .[1] == "pullRequest"));
     if (.data | type) != "object" then (.errors[0].message // .message // "the answer has no data")
-    else [.errors[]? | select($allow == 0 or .type != "NOT_FOUND")][0] | if . then .message // "unknown error" else empty end end' "$out") ||
+    else [.errors[]? | select($allow == 0 or (named | not))][0] | if . then .message // "unknown error" else empty end end' "$out") ||
     die "GitHub read failed: an answer prbots cannot read"
   if [[ -n $msg ]]; then
     case $msg in *[Rr]ate\ limit* | *too\ quickly*) msg+=" (rate limited: see gh api rate_limit for the reset time)" ;; esac
@@ -189,13 +192,15 @@ gql() {
 }
 
 # Check results and review threads come 100 a page. follow_up fetches the rest for the PR nodes in
-# the JSON array file $1, in place: one batched call per round (50 pages each), at most 10 rounds.
-# Whatever is still unread after that keeps hasNextPage, and the output says the count is a minimum.
-CTX_FIELDS='__typename ...on CheckRun{name status conclusion startedAt checkSuite{workflowRun{event workflow{name}}}}
+# the JSON array file $1, in place: one batched call per round (50 pages each), at most FOLLOW_ROUNDS
+# rounds. Whatever is still unread after that keeps hasNextPage, and the output says the count is a
+# minimum. A page that was asked for and did not come, or a cursor that does not move, is a failed read.
+FOLLOW_ROUNDS=10
+CTX_FIELDS='__typename ...on CheckRun{databaseId name status conclusion checkSuite{workflowRun{event workflow{name}}}}
 ...on StatusContext{context state createdAt}'
 follow_up() {
   local f=$1 round=0 i line
-  while ((round < 10)); do
+  while ((round < FOLLOW_ROUNDS)); do
     round=$((round + 1))
     # one query per line, as a JSON string: a query can hold newlines
     jq -c --arg ctx "$CTX_FIELDS" '
@@ -215,13 +220,24 @@ follow_up() {
       gql "$TMP/more.$i.json" 0 -f query="$(jq -r . <<<"$line")"
     done <"$TMP/more.queries"
     jq -s 'map(.data) | add' "$TMP"/more.*.json >"$TMP/more.answer"
+    # the pages asked for are exactly those with hasNextPage, the same test as above
     jq --slurpfile a "$TMP/more.answer" '$a[0] as $r
-      | reduce range(0; length) as $i (.;
-          ($r["t\($i)"].reviewThreads) as $t | ($r["c\($i)"].statusCheckRollup.contexts) as $c
-          | (if $t then .[$i].reviewThreads.nodes += $t.nodes | .[$i].reviewThreads.pageInfo = $t.pageInfo else . end)
-          | (if $c then .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.nodes += $c.nodes
-                      | .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo = $c.pageInfo else . end))' \
-      "$f" >"$f.new"
+      | def page($old; $new; $what; $url):
+          if ($new.pageInfo | type) != "object" or ($new.nodes | type) != "array" then error("no next page of \($what) for \($url)")
+          elif $new.pageInfo.hasNextPage == true and $new.pageInfo.endCursor == $old.pageInfo.endCursor then error("the \($what) of \($url) do not page on")
+          else $new end;
+        reduce range(0; length) as $i (.;
+          .[$i] as $p | ($p.commits.nodes[0].commit // {}) as $cm
+          | (if $p.reviewThreads.pageInfo.hasNextPage == true then
+               page($p.reviewThreads; $r["t\($i)"].reviewThreads; "review threads"; $p.url) as $t
+               | .[$i].reviewThreads.nodes += $t.nodes | .[$i].reviewThreads.pageInfo = $t.pageInfo
+             else . end)
+          | (if $cm.statusCheckRollup.contexts.pageInfo.hasNextPage == true then
+               page($cm.statusCheckRollup.contexts; $r["c\($i)"].statusCheckRollup.contexts; "checks"; $p.url) as $c
+               | .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.nodes += $c.nodes
+               | .[$i].commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo = $c.pageInfo
+             else . end))' \
+      "$f" >"$f.new" 2>"$TMP/more.err" || die "GitHub read failed: $(sed -E 's/^jq: error \(at [^)]*\): //' "$TMP/more.err" | head -c 300)"
     mv "$f.new" "$f"
   done
 }
@@ -503,10 +519,12 @@ def passed: . as $s | ["SUCCESS", "NEUTRAL", "SKIPPED"] | any(. == $s);
 def failed: . as $s | ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"] | any(. == $s);
 # Each workflow run of a check stays in the rollup. Like gh pr checks, keep the latest run per
 # check name, workflow and event, so an old failure that a later run replaced does not count.
+# Latest by databaseId, which grows with each new run: a queued rerun has no start time yet.
 def row:
   (.commits.nodes[0].commit.statusCheckRollup.contexts // {}) as $cx
   | ([($cx.nodes // [])[]
-      | {name: (.name // .context), state: cstate, at: (.startedAt // .createdAt // ""),
+      | {name: (.name // .context), state: cstate,
+         at: (if .__typename == "CheckRun" then .databaseId else .createdAt end),
          key: (if .__typename == "CheckRun" then [.name, .checkSuite.workflowRun.workflow.name, .checkSuite.workflowRun.event]
                else ["status", .context] end)}]
      | group_by(.key) | map(max_by(.at))) as $checks
@@ -517,7 +535,7 @@ def row:
      checks: {total: ($checks | length), passed: ([$checks[] | select(.state | passed)] | length),
               failing: [$checks[] | select(.state | failed) | .name],
               pending: [$checks[] | select((.state | passed | not) and (.state | failed | not)) | .name],
-              complete: ($cx.pageInfo.hasNextPage != true)},
+              read: ($cx.nodes // [] | length), complete: ($cx.pageInfo.hasNextPage != true)},
      threads: {total: .reviewThreads.totalCount,
                unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length),
                complete: (.reviewThreads.pageInfo.hasNextPage != true)}};
@@ -525,12 +543,14 @@ JQ
 
 IFS= read -r -d '' JQ_LIST_TEXT <<'JQ' || true
 def count($n; $one; $many): if $n > 0 then "\($n) \(if $n == 1 then $one else $many end)" else empty end;
+# checks past the last page read (over 1,100) are unknown: never "passed" then
 def checks_word: .checks as $c
-  | (if $c.complete then "" else " (first \($c.total) read)" end) as $part
-  | if $c.total == 0 then "no checks"
-    elif ($c.failing | length) > 0 then "✗ \($c.failing | unique | names(2))\(if ($c.pending | length) > 0 then " · \($c.pending | length) pending" else "" end)\($part)"
-    elif ($c.pending | length) > 0 then "… \($c.pending | length)/\($c.total) pending\($part)"
-    else "✓ \($c.total) passed\($part)" end;
+  | (if ($c.pending | length) > 0 then " · \($c.pending | length) pending" else "" end) as $pend
+  | if $c.total == 0 and $c.complete then "no checks"
+    elif ($c.failing | length) > 0 then "✗ \($c.failing | unique | names(2))\($pend)\(if $c.complete then "" else " · more not read" end)"
+    elif ($c.complete | not) then "? \($c.read) read, none failing\($pend) · more not read"
+    elif ($c.pending | length) > 0 then "… \($c.pending | length)/\($c.total) pending"
+    else "✓ \($c.total) passed" end;
 def threads_word: "\(.threads.unresolved)\(if .threads.complete then "" else "+" end) unresolved";
 ([.prs[] | ["\(.repo)#\(.number)", state_word, (.head | s7), checks_word, threads_word, review_word,
             (merge_word // "-"), (.updated_at | ago), (.title | clip(50))]]) as $rows
@@ -542,11 +562,13 @@ def threads_word: "\(.threads.unresolved)\(if .threads.complete then "" else "+"
       ([count($t.open; "open"; "open"), count($t.draft; "draft"; "drafts"), count($t.merged; "merged"; "merged"),
         count($t.closed; "closed"; "closed")] | select(length > 0) | join(", ")),
       ([count($t.checks_passed; "passing"; "passing"), count($t.checks_failing; "failing"; "failing"),
-        count($t.checks_pending; "pending"; "pending"), count($t.no_checks; "without checks"; "without checks")]
+        count($t.checks_pending; "pending"; "pending"), count($t.no_checks; "without checks"; "without checks"),
+        count($t.checks_partial; "not all read"; "not all read")]
        | select(length > 0) | "checks: " + join(", ")),
       ([count($t.conflicts; "conflicting"; "conflicting"), count($t.mergeable_unknown; "mergeable unknown"; "mergeable unknown")]
        | select(length > 0) | join(", ")),
-      count($t.unresolved_threads; "unresolved thread"; "unresolved threads"),
+      (if $t.threads_partial > 0 then "\($t.unresolved_threads)+ unresolved threads"
+       else count($t.unresolved_threads; "unresolved thread"; "unresolved threads") end),
       count($t.missing; "not found"; "not found"),
       (.listing | select(. != null) | if .matched > .shown then "showing \(.shown) of \(.matched) matched, raise --limit"
                                       elif .matched == 0 then "searched: \(.queries | join(" ; "))" else empty end)]
@@ -645,13 +667,16 @@ list_main() {
        listing: (if ($qs | length) > 0 then {queries: $qs, matched: ($matched | add // 0), shown: ($listed[0] | length)} else null end),
        totals: {prs: ($prs | length), open: ($prs | n(.state == "OPEN" and (.draft | not))), draft: ($prs | n(.state == "OPEN" and .draft)),
                 merged: ($prs | n(.state == "MERGED")), closed: ($prs | n(.state == "CLOSED")),
-                checks_passed: ($prs | n(.checks.total > 0 and (.checks.failing | length) == 0 and (.checks.pending | length) == 0)),
                 checks_failing: ($prs | n((.checks.failing | length) > 0)),
-                checks_pending: ($prs | n((.checks.failing | length) == 0 and (.checks.pending | length) > 0)),
-                no_checks: ($prs | n(.checks.total == 0)),
+                # with no failure seen, a PR whose checks were not all read is not passing or pending
+                checks_partial: ($prs | n((.checks.failing | length) == 0 and (.checks.complete | not))),
+                checks_passed: ($prs | n(.checks.complete and .checks.total > 0 and (.checks.failing | length) == 0 and (.checks.pending | length) == 0)),
+                checks_pending: ($prs | n(.checks.complete and (.checks.failing | length) == 0 and (.checks.pending | length) > 0)),
+                no_checks: ($prs | n(.checks.complete and .checks.total == 0)),
                 conflicts: ($prs | n(.state == "OPEN" and .mergeable == "CONFLICTING")),
                 mergeable_unknown: ($prs | n(.state == "OPEN" and .mergeable != "MERGEABLE" and .mergeable != "CONFLICTING")),
-                unresolved_threads: ($prs | map(.threads.unresolved) | add // 0), missing: ($missing | length)}}' >"$TMP/list.json"
+                unresolved_threads: ($prs | map(.threads.unresolved) | add // 0),
+                threads_partial: ($prs | n(.threads.complete | not)), missing: ($missing | length)}}' >"$TMP/list.json"
   if ((JSON)); then jq . "$TMP/list.json"; else jq -r "$JQ_DEFS $JQ_LIST_TEXT" "$TMP/list.json"; fi
   [[ $(jq '.missing | length' "$TMP/list.json") == 0 ]] || exit 1
   exit 0
@@ -669,13 +694,18 @@ if [[ -z $PR ]]; then
 fi
 OWNER=${REPO%%/*} NAME=${REPO#*/}
 
-# --need by default: codex, plus sar when the repo has an architecture-review workflow. A rate limit
-# here is an error: read as "no such workflow", it would quietly drop the SAR from the gate.
+# --need by default: codex, plus sar when the repo has an architecture-review workflow. A failed read
+# here is an error: read as "no such workflow", it would quietly drop the SAR from the gate. Only a
+# token that may not read Actions (403/404) keeps the old answer, codex alone, as before.
 default_need() {
   local wf rc=0
   wf=$(gh api "repos/$REPO/actions/workflows?per_page=100" --jq '.workflows[].path' 2>"$TMP/wf.err") || rc=$?
-  if ((rc)) && grep -qiE 'rate limit|too quickly' "$TMP/wf.err"; then
-    die "GitHub read failed: $(tr '\n' ' ' <"$TMP/wf.err" | cut -c1-300) (rate limited: see gh api rate_limit for the reset time)"
+  if ((rc)); then
+    if grep -qiE 'rate limit|too quickly' "$TMP/wf.err"; then
+      die "GitHub read failed: $(tr '\n' ' ' <"$TMP/wf.err" | cut -c1-300) (rate limited: see gh api rate_limit for the reset time)"
+    elif ! grep -qE 'HTTP 40[34]' "$TMP/wf.err"; then
+      die "could not read $REPO's workflows: $(tr '\n' ' ' <"$TMP/wf.err" | cut -c1-300)"
+    fi
   fi
   NEED=codex
   if grep -qi archit <<<"$wf"; then NEED+=,sar; fi

@@ -144,7 +144,7 @@ and the line says how many more there are.
   `--mine`, `--state open|closed|merged|all` (closed includes merged), `--limit N` (default 50;
   the totals line says how many matched).
 - **Checks** count the latest run of each check, as `gh pr checks` does, so a failed run that a
-  later run replaced does not count.
+  later run replaced does not count. A queued rerun counts as pending.
 - **Exit**: 0 when prbots read every PR. 1 when a PR you named does not exist: it gets a
   `not found` line, and prbots prints the rest. 3 for a usage error or a failed read. A rate limit
   is always exit 3, never "no checks".
@@ -188,7 +188,8 @@ say so. Reads the last 50 review threads. A reply does not clear a finding in a 
 comment; only a new Codex review does, or a person who merges by hand.
 
 `prbots list` reads every page of checks and review threads, up to 1,100 of each per PR. Past
-that, the line says the count is a minimum (`5+ unresolved`, `(first 1100 read)`). A `-R`
+that, the line says the count is a minimum (`5+ unresolved`), and checks it could not read
+are never "passed" (`? 1100 read, none failing · more not read`). A `-R`
 listing comes from GitHub search. Search can miss a PR opened a few seconds ago, so name that PR
 to read it directly. The digest's `ci` line
 counts every run of a check, also the replaced ones, as it did before `list` came.
