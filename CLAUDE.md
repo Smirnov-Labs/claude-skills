@@ -52,6 +52,7 @@ This section grows as patterns and preferences are discovered during work on thi
 - **After a change to `tp-scan`,** run `tests/tp-scan.sh`. It builds one synthetic repo per pattern in a temp dir, and canary files prove that the scan ran nothing.
 - **After a change to `nonstop`,** run `tests/nonstop.sh`. It runs the Stop hook and the turn-on and turn-off commands from SKILL.md with a temporary HOME and two fake sessions, in bash and, if it is installed, zsh.
 - **After a change to `wtclean`,** run `tests/wtclean.sh`. It uses real git repos in a temp dir, with a fake `gh` and a fake Orca CLI on PATH. A `sleep` inside a worktree plays the busy process, and a fake `lsof` plays macOS.
+- **After a change to `ios-ship`, `ios-asc` or `ios-sim-verify`,** run `tests/ios-ship.sh`, `tests/ios-asc.sh` and `tests/ios-sim-verify.sh`. Fake Xcode tools (`xcodebuild`, `xcrun`, `codesign`, `security`, `sysctl`) on PATH and a local fake App Store Connect API stand in for the Mac and Apple, so the suites run on Linux. A sleeper named `log stream` plays the process altool leaves behind. No suite runs real Xcode: before you trust a change to an `xcodebuild` or `simctl` call, run it once on a Mac.
 - **CI runs every suite on each PR.** `.github/workflows/tests.yml` runs each `tests/*.sh` as its own job on every PR and every push to main. A new suite runs there with no change to the workflow. If a suite needs a tool that the runner lacks, add the tool to the workflow's install step. CI runs on Ubuntu only, so the macOS run of `tests/skillsync.sh` under `/bin/bash` is still yours to do.
 - **Merges:** `prland <PR> --need sar,ci` (the pr-land skill): squash, with a subject that ends in `(#N)`, then the branch and worktree go. Machines pick up main at their next `skillsync`.
 
@@ -99,6 +100,8 @@ After that, `skillsync` pulls and relinks, and `skillsync add <git-url>` adds an
 | `pr-land` | Merge a PR once `prbots` says CLEAN, confirm MERGED, then remove its own worktree and branch and sync main (`prland`) |
 | `cleaning-merged-worktrees` | `wtclean`: remove worktrees whose PR merged and that hold nothing local; weekly Orca automation recipe |
 | `finding-latest-versions` | `latest-version`: the newest GitHub release or container image tag, sorted as versions, and image digests |
+| `ios-testflight-release` | `ios-ship` (archive a clean snapshot of HEAD, check, upload to TestFlight) and `ios-asc` (one blocking wait, add to an internal group, What to Test) |
+| `ios-simulator-verify` | `ios-sim-verify`: build and run on a private temporary simulator, screenshots in light, dark and Dynamic Type sizes, deleted on exit |
 | `bd-to-br-migration` | Migrate docs from bd (beads) to br (beads_rust) |
 | `debugging-kubernetes-rollouts` | Debug failed Kubernetes rollouts and ArgoCD / GitOps sync problems |
 | `debugging-nodejs-apps` | Systematic debugging of Node.js startup, dependency, and runtime failures |

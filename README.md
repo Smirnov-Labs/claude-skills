@@ -68,6 +68,8 @@ Use one method or the other on a machine, not both, or each skill loads twice.
 | **pr-land** | Lands a PR with `prland`: merges only on a CLEAN `prbots` verdict, confirms MERGED, then removes that PR's own worktree and branch and fast-forwards main. In Orca, it also marks the workspace card completed and removes the worktree through Orca | "merge it", "land it", "ship it" |
 | **cleaning-merged-worktrees** | Removes git worktrees whose PR merged and that hold nothing local, with `wtclean`. A plain run only reports, and every worktree it keeps gets a reason. Includes a recipe for a weekly Orca cleanup automation | "clean up merged worktrees", "which worktrees can go" |
 | **finding-latest-versions** | Finds the newest release of a GitHub repo, or the newest tag of a container image on any OCI registry, with `latest-version`. It sorts tags as versions, skips pre-releases unless asked, reads every page, and prints image digests | "latest version of", "newest release", "bump the image tag" |
+| **ios-testflight-release** | Ships an iOS build to TestFlight with `ios-ship`: it archives a clean `git archive` snapshot of HEAD, checks the load and takes a lock so only one build runs, checks the signed IPA, uploads with altool and stops the `log stream` process altool leaves behind. `ios-asc` waits for processing in one blocking call, adds the build to an internal group and sets What to Test | "ship to TestFlight", "upload a build", "add the build to the group" |
+| **ios-simulator-verify** | Builds an iOS app and runs it on a private temporary simulator with `ios-sim-verify`: screenshots in light and dark mode and at Dynamic Type sizes, optional tests, and the simulator deleted on every exit. Other simulators are never touched | "check it on the simulator", "take a screenshot", "does it launch" |
 | **bd-to-br-migration** | Migrates docs and scripts from bd (beads) to br (beads_rust) | "migrate from bd to br", "beads migration" |
 | **debugging-kubernetes-rollouts** | Systematic debugging of failed rollouts, ArgoCD sync issues, pod failures, and image pulls | "rollout is stuck", "ArgoCD won't sync" |
 | **debugging-nodejs-apps** | Systematic debugging of Node.js startup, dependency, and runtime failures | "service won't start", "npm error" |
@@ -96,6 +98,8 @@ The `evaluating-third-party-tools` skill's `tp-scan` needs Python 3 (standard li
 The `watching-pr-bot-reviews` and `pr-fix` skills require the [GitHub CLI](https://cli.github.com/) (`gh`) authenticated against the repo, and a repo whose PRs are reviewed by Codex and/or an Architecture-Review GitHub Action.
 
 The `finding-latest-versions` skill needs Python 3. It calls GitHub through `gh` when gh has a login, and through the public API when it has none.
+
+The `ios-testflight-release` and `ios-simulator-verify` skills need macOS with Xcode and Python 3. `ios-asc` uses the Python `cryptography` package when it is installed, and signs in pure Python when it is not. `ios-ship` and `ios-asc` need an App Store Connect API key.
 
 ## What's in This Repo
 

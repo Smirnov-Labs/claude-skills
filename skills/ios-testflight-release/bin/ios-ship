@@ -1,0 +1,466 @@
+#!/usr/bin/env bash
+# ios-ship: archive, sign, check and upload one iOS build to TestFlight, from a clean
+# snapshot of HEAD. Run it from the app's git checkout. See `ios-ship --help`.
+# Keep it bash 3.2 compatible: macOS runs /bin/bash 3.2 when PATH has no newer bash.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: ios-ship [--config FILE] [options]
+
+Archive, sign, check and upload one build to TestFlight, from a clean snapshot of
+HEAD. Run it from the app's git checkout.
+
+  --config FILE            KEY=VALUE settings (default: $IOS_SHIP_CONFIG, if set)
+  --project PATH           IOS_PROJECT: the .xcodeproj, relative to the repo root
+  --workspace PATH         IOS_WORKSPACE: or the .xcworkspace
+  --scheme NAME            IOS_SCHEME
+  --configuration NAME     IOS_CONFIGURATION (default Release)
+  --bundle-id ID           IOS_BUNDLE_ID: the app target's bundle ID
+  --app-id ID              IOS_APP_ID: the app's Apple ID in App Store Connect
+  --team-id ID             IOS_TEAM_ID: the Apple Developer team ID
+  --group NAME             IOS_GROUP: the internal TestFlight group for --what-to-test
+  --signing cloud|manual   IOS_SIGNING (default cloud): cloud-managed signing
+                           through the API key, or the project's own profiles
+  --export-options PLIST   IOS_EXPORT_OPTIONS: needed for manual signing
+  --prepare CMD            IOS_PREPARE: run in the snapshot before the build,
+                           such as 'pod install' or 'xcodegen generate'
+  --ci-workflow FILE       IOS_CI_WORKFLOW: refuse unless this GitHub Actions
+                           workflow's latest run on HEAD is green (needs gh)
+  --version X / --build N  refuse unless the project has this version and build
+  --what-to-test TEXT      after the upload, run `ios-asc finish` with --group
+  --max-load N             IOS_MAX_LOAD: busy above this 1-minute load (default:
+                           the CPU count)
+  --wait-busy SECS         when the Mac is busy, wait up to SECS (default 0)
+  --allow-dirty            ship HEAD even though the tree has uncommitted changes
+  --allow-unpushed         ship HEAD even though no remote branch has it
+  --dry-run                run every check, print the build commands, build nothing
+
+The App Store Connect key comes from ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_FILE
+(default ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8). A flag beats the
+config file, and the config file beats the environment.
+
+exit: 0 uploaded, 1 build or upload failed, 2 usage error or refused,
+      3 busy (nothing started), 4 or 5 from `ios-asc finish`
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() { code=$1; shift; printf 'ios-ship: %s\n' "$*" >&2; exit "$code"; }
+
+KEYS="ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_FILE IOS_PROJECT IOS_WORKSPACE IOS_SCHEME IOS_CONFIGURATION \
+IOS_BUNDLE_ID IOS_APP_ID IOS_TEAM_ID IOS_GROUP IOS_SIGNING IOS_EXPORT_OPTIONS IOS_PREPARE \
+IOS_CI_WORKFLOW IOS_MAX_LOAD"
+
+# ---- options: a flag goes to F_<KEY> and is applied after the config file
+config=${IOS_SHIP_CONFIG:-}
+want_version='' want_build='' what_to_test='' wait_busy=0
+allow_dirty=0 allow_unpushed=0 dry_run=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --allow-dirty) allow_dirty=1; shift; continue ;;
+    --allow-unpushed) allow_unpushed=1; shift; continue ;;
+    --dry-run) dry_run=1; shift; continue ;;
+  esac
+  [ $# -ge 2 ] || die 2 "$1 needs a value (see ios-ship --help)"
+  # shellcheck disable=SC2034  # F_* are read back through ${!fkey} below
+  case $1 in
+    --config) config=$2 ;;
+    --project) F_IOS_PROJECT=$2 ;;
+    --workspace) F_IOS_WORKSPACE=$2 ;;
+    --scheme) F_IOS_SCHEME=$2 ;;
+    --configuration) F_IOS_CONFIGURATION=$2 ;;
+    --bundle-id) F_IOS_BUNDLE_ID=$2 ;;
+    --app-id) F_IOS_APP_ID=$2 ;;
+    --team-id) F_IOS_TEAM_ID=$2 ;;
+    --group) F_IOS_GROUP=$2 ;;
+    --signing) F_IOS_SIGNING=$2 ;;
+    --export-options) F_IOS_EXPORT_OPTIONS=$2 ;;
+    --prepare) F_IOS_PREPARE=$2 ;;
+    --ci-workflow) F_IOS_CI_WORKFLOW=$2 ;;
+    --max-load) F_IOS_MAX_LOAD=$2 ;;
+    --version) want_version=$2 ;;
+    --build) want_build=$2 ;;
+    --what-to-test) what_to_test=$2 ;;
+    --wait-busy) wait_busy=$2 ;;
+    *) die 2 "unknown option $1 (see ios-ship --help)" ;;
+  esac
+  shift 2
+done
+
+# shellcheck disable=SC2088  # a literal ~/ at the start of a value
+expand_home() { case $1 in "~/"*) printf '%s' "$HOME/${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+
+# ---- settings: the environment, then the config file, then flags. The file is read, never
+# sourced, the same way ios-asc reads it: KEY=VALUE, # comments, optional `export `.
+if [ -n "$config" ]; then
+  config=$(expand_home "$config")
+  [ -f "$config" ] || die 2 "config file $config not found"
+  case $config in /*) ;; *) config="$PWD/$config" ;; esac
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "${line%$'\r'}" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/[[:space:]]+$//')
+    case $line in '#'*|'') continue ;; *=*) ;; *) continue ;; esac
+    key=$(printf '%s' "${line%%=*}" | sed -E 's/[[:space:]]+$//')
+    val=$(printf '%s' "${line#*=}" | sed -E 's/^[[:space:]]+//')
+    case $val in   # a quoted value runs to its closing quote; otherwise ` #` starts a comment
+      \"*) val=${val#\"}; val=${val%%\"*} ;;
+      \'*) val=${val#\'}; val=${val%%\'*} ;;
+      *) val=$(printf '%s' "$val" | sed -E 's/[[:space:]]+#.*$//') ;;
+    esac
+    case " $KEYS " in *" $key "*) printf -v "$key" '%s' "$val" ;; esac
+  done < "$config"
+fi
+for key in $KEYS; do
+  fkey="F_$key"
+  if [ -n "${!fkey:-}" ]; then printf -v "$key" '%s' "${!fkey}"; fi
+done
+IOS_CONFIGURATION=${IOS_CONFIGURATION:-Release}
+IOS_SIGNING=${IOS_SIGNING:-cloud}
+IOS_PROJECT=${IOS_PROJECT:-} IOS_WORKSPACE=${IOS_WORKSPACE:-} IOS_SCHEME=${IOS_SCHEME:-}
+IOS_BUNDLE_ID=${IOS_BUNDLE_ID:-} IOS_APP_ID=${IOS_APP_ID:-} IOS_TEAM_ID=${IOS_TEAM_ID:-}
+IOS_GROUP=${IOS_GROUP:-} IOS_EXPORT_OPTIONS=${IOS_EXPORT_OPTIONS:-} IOS_PREPARE=${IOS_PREPARE:-}
+IOS_CI_WORKFLOW=${IOS_CI_WORKFLOW:-} ASC_KEY_ID=${ASC_KEY_ID:-} ASC_ISSUER_ID=${ASC_ISSUER_ID:-}
+
+[ -n "$IOS_SCHEME" ] || die 2 "set --scheme (or IOS_SCHEME)"
+[ -n "$IOS_BUNDLE_ID" ] || die 2 "set --bundle-id (or IOS_BUNDLE_ID)"
+[ -n "$IOS_APP_ID" ] || die 2 "set --app-id (or IOS_APP_ID): the app's Apple ID, a number"
+if [ -n "$IOS_PROJECT" ] && [ -n "$IOS_WORKSPACE" ]; then die 2 "set --project or --workspace, not both"; fi
+[ -n "$IOS_PROJECT$IOS_WORKSPACE" ] || die 2 "set --project or --workspace (or IOS_PROJECT / IOS_WORKSPACE)"
+if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ]; then die 2 "set ASC_KEY_ID and ASC_ISSUER_ID (config file or environment)"; fi
+key_file=$(expand_home "${ASC_KEY_FILE:-$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8}")
+[ -r "$key_file" ] || die 2 "cannot read the API key file $key_file (set ASC_KEY_FILE)"
+case $key_file in /*) ;; *) key_file="$PWD/$key_file" ;; esac
+case $IOS_SIGNING in
+  cloud) [ -n "$IOS_TEAM_ID" ] || die 2 "cloud signing needs --team-id (or IOS_TEAM_ID)" ;;
+  manual) [ -n "$IOS_EXPORT_OPTIONS" ] || die 2 "manual signing needs --export-options PLIST" ;;
+  *) die 2 "--signing must be cloud or manual, not $IOS_SIGNING" ;;
+esac
+if [ -n "$IOS_EXPORT_OPTIONS" ]; then
+  IOS_EXPORT_OPTIONS=$(expand_home "$IOS_EXPORT_OPTIONS")
+  [ -f "$IOS_EXPORT_OPTIONS" ] || die 2 "export options $IOS_EXPORT_OPTIONS not found"
+  case $IOS_EXPORT_OPTIONS in /*) ;; *) IOS_EXPORT_OPTIONS="$PWD/$IOS_EXPORT_OPTIONS" ;; esac
+fi
+if [ -n "$what_to_test" ] && [ -z "$IOS_GROUP" ]; then die 2 "--what-to-test needs --group (or IOS_GROUP)"; fi
+case $wait_busy in ''|*[!0-9]*) die 2 "--wait-busy takes whole seconds" ;; esac
+for tool in xcodebuild xcrun git python3; do
+  command -v "$tool" >/dev/null 2>&1 || die 2 "$tool not found: ios-ship runs on macOS with Xcode"
+done
+here=$(cd "$(dirname "$0")" && pwd)
+asc="$here/ios-asc"
+[ -x "$asc" ] || asc=$(command -v ios-asc || true)
+[ -n "$asc" ] || die 2 "ios-asc not found next to ios-ship or on PATH"
+asc_flags=(--key-id "$ASC_KEY_ID" --issuer-id "$ASC_ISSUER_ID" --key-file "$key_file" --app-id "$IOS_APP_ID")
+
+# ---- the repo: what ships is HEAD, committed and pushed
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || die 2 "run ios-ship inside the app's git checkout"
+cd "$repo"
+sha=$(git rev-parse HEAD)
+if [ -n "$IOS_WORKSPACE" ]; then container_flag=-workspace container=$IOS_WORKSPACE
+else container_flag=-project container=$IOS_PROJECT; fi
+case $container in "$repo"/*) container=${container#"$repo"/} ;; /*) die 2 "$container is outside the repo $repo" ;; esac
+container=${container%/}
+git cat-file -e "$sha:$container" 2>/dev/null || die 2 "HEAD has no $container: the build uses committed files only"
+say "repo: $repo"
+say "commit: $sha"
+if [ -n "$(git status --porcelain)" ]; then
+  [ "$allow_dirty" = 1 ] || die 2 "refusing: the tree has uncommitted changes. Commit them, or pass --allow-dirty to ship HEAD without them"
+  say "note: the tree has uncommitted changes; they stay out of the build"
+fi
+git fetch -q origin 2>/dev/null || say "note: git fetch failed; checking the remote branches this checkout already knows"
+if [ -z "$(git branch -r --contains "$sha" 2>/dev/null)" ]; then
+  [ "$allow_unpushed" = 1 ] || die 2 "refusing: no remote branch has $sha. Push it, or pass --allow-unpushed"
+  say "note: no remote branch has $sha"
+fi
+if [ -n "$IOS_CI_WORKFLOW" ]; then
+  ci=$(gh run list --commit "$sha" --workflow "$IOS_CI_WORKFLOW" --limit 1 --json status,conclusion \
+    --jq '.[0] | [.status, .conclusion] | @tsv' 2>/dev/null) || die 2 "refusing: cannot read CI runs with gh"
+  [ "$ci" = "completed"$'\t'"success" ] || die 2 "refusing: the latest $IOS_CI_WORKFLOW run on $sha is not green (${ci:-no run})"
+  say "CI: $IOS_CI_WORKFLOW green on $sha"
+fi
+
+# ---- the Mac: one xcodebuild at a time, and not on a loaded machine.
+# ios-sim-verify takes the same lock, so the two never build at once.
+lock=${IOS_XCODEBUILD_LOCK:-${TMPDIR:-/tmp}/ios-xcodebuild.lock}
+max_load=${IOS_MAX_LOAD:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}
+busy_reason() {
+  load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')
+  if [ -n "$load" ] && ! awk -v l="$load" -v m="$max_load" 'BEGIN { exit !(l <= m) }'; then
+    say "load $load is over $max_load"; return
+  fi
+  if pgrep -x xcodebuild >/dev/null 2>&1; then say "another xcodebuild is running"; return; fi
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then say "PID $holder holds $lock"; fi
+}
+take_lock() {   # the lock is a symlink whose target is the owner's PID: ln -s is atomic
+  ln -s "$$" "$lock" 2>/dev/null && return 0
+  # The owner may be gone. Take over only under a second lock, and read the owner again
+  # there, so two runs that both saw a dead owner cannot both take over.
+  find "$lock.takeover" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null || true
+  mkdir "$lock.takeover" 2>/dev/null || return 1
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f "$lock"; fi
+  if ln -s "$$" "$lock" 2>/dev/null; then got=0; else got=1; fi
+  rmdir "$lock.takeover" 2>/dev/null || true
+  return "$got"
+}
+waited=0
+while :; do
+  reason=$(busy_reason)
+  if [ -z "$reason" ] && take_lock; then break; fi
+  [ -n "$reason" ] || reason="another run took $lock"
+  if [ "$waited" -ge "$wait_busy" ]; then die 3 "busy: $reason. Nothing started; run again in a few minutes"; fi
+  step=$(( wait_busy - waited < 30 ? wait_busy - waited : 30 ))
+  say "busy: $reason; waiting"
+  sleep "$step"; waited=$((waited + step))
+done
+
+work='' child=''
+# altool leaves an orphaned `log stream ... altool` process behind, in the folder it ran from.
+# altool runs only in $work, so stop those processes that have $work open, and nothing else.
+stop_leftovers() {
+  [ -n "$work" ] && command -v lsof >/dev/null 2>&1 || return 0
+  for pid in $(lsof -t +d "$work" 2>/dev/null | sort -u); do
+    [ "$pid" = "$$" ] && continue
+    case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+      *"log stream"*altool*)   # it can exit by itself before the kill: that is fine too
+        if kill "$pid" 2>/dev/null; then say "stopped the log stream altool left behind (PID $pid)"; fi ;;
+    esac
+  done
+  return 0
+}
+# shellcheck disable=SC2329  # run by the EXIT trap
+finish_up() {
+  if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+  stop_leftovers || true
+  if [ "$(readlink "$lock" 2>/dev/null)" = "$$" ]; then rm -f "$lock"; fi
+}
+run_logged() {   # run_logged <log> <command...>: in the background, so INT or TERM stops it at once
+  log=$1; shift
+  "$@" > "$log" 2>&1 &
+  child=$!
+  rc=0
+  wait "$child" || rc=$?
+  child=''
+  return "$rc"
+}
+resume_cmd() {   # resume_cmd [args...]: the ios-asc finish command, with the settings this run used
+  set -- --app-id "$IOS_APP_ID" --key-file "$key_file" --build "$build" --version "$version" "$@"
+  if [ -n "$config" ]; then set -- --config "$config" "$@"; fi
+  printf 'ios-asc finish'
+  printf ' %q' "$@"
+}
+trap finish_up EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+say "load: $(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}') (limit $max_load)"
+work=$(mktemp -d "${TMPDIR:-/tmp}/ios-ship.XXXXXX")
+say "scratch: $work"
+
+# ---- the snapshot: HEAD's files and its submodules, so later edits can't reach the build
+snapshot() {   # snapshot <repo dir> <commit> <dest>
+  mkdir -p "$3"
+  git -C "$1" archive "$2" | tar -x -C "$3"
+  git -C "$1" cat-file -e "$2:.gitmodules" 2>/dev/null || return 0
+  git -C "$1" ls-tree -r "$2" | while read -r _mode type obj path; do
+    [ "$type" = commit ] || continue
+    git -C "$1/$path" cat-file -e "$obj^{commit}" 2>/dev/null \
+      || die 2 "submodule $path is not checked out at $obj: run git submodule update --init --recursive"
+    snapshot "$1/$path" "$obj" "$3/$path"
+  done
+}
+src="$work/src"
+snapshot "$repo" "$sha" "$src"
+cd "$src"
+if [ -n "$IOS_PREPARE" ]; then
+  say "prepare: $IOS_PREPARE"
+  bash -c "$IOS_PREPARE" > "$work/prepare.log" 2>&1 || { tail -20 "$work/prepare.log"; die 1 "prepare failed; full log: $work/prepare.log"; }
+fi
+
+# Homebrew's rsync breaks `xcodebuild -exportArchive`. Put the system one first on PATH,
+# through a folder that holds only rsync, so no other Homebrew tool is shadowed.
+mkdir "$work/bin"
+ln -s /usr/bin/rsync "$work/bin/rsync"
+export PATH="$work/bin:$PATH"
+
+# ---- version and build: one value across the app and its extensions, not uploaded yet
+if ! xcodebuild "$container_flag" "$container" -scheme "$IOS_SCHEME" -configuration "$IOS_CONFIGURATION" \
+  -sdk iphoneos -showBuildSettings -json > "$work/settings.json" 2> "$work/settings.log"; then
+  grep -E 'error' "$work/settings.log" | head -10 || true
+  die 1 "xcodebuild -showBuildSettings failed; full log: $work/settings.log"
+fi
+# One line per app or extension target: name, product type, bundle ID, version, build.
+# Flutter sets FLUTTER_BUILD_NAME and FLUTTER_BUILD_NUMBER instead of the Xcode settings.
+targets=$(python3 -I -c '
+import json, sys
+for entry in json.load(open(sys.argv[1])):
+    s = entry.get("buildSettings", {})
+    kind = s.get("PRODUCT_TYPE", "")
+    if kind.startswith("com.apple.product-type.application") or "extension" in kind:
+        print("\t".join([entry.get("target", "?"), kind, s.get("PRODUCT_BUNDLE_IDENTIFIER", ""),
+                         s.get("MARKETING_VERSION") or s.get("FLUTTER_BUILD_NAME", ""),
+                         s.get("CURRENT_PROJECT_VERSION") or s.get("FLUTTER_BUILD_NUMBER", "")]))
+' "$work/settings.json") || die 1 "cannot read $work/settings.json"
+[ -n "$targets" ] || die 2 "scheme $IOS_SCHEME builds no app or extension target"
+printf '%s\n' "$targets" | awk -F'\t' '{ printf "target: %s (%s) %s (%s)\n", $1, $3, $4, $5 }'
+printf '%s\n' "$targets" | awk -F'\t' -v b="$IOS_BUNDLE_ID" '$3 == b && $2 ~ /application/ { found = 1 } END { exit !found }' \
+  || die 2 "refusing: scheme $IOS_SCHEME builds no app with bundle ID $IOS_BUNDLE_ID"
+version=$(printf '%s\n' "$targets" | cut -f4 | sort -u)
+build=$(printf '%s\n' "$targets" | cut -f5 | sort -u)
+case "$version$build" in *"
+"*) die 2 "refusing: the targets disagree on MARKETING_VERSION or CURRENT_PROJECT_VERSION. Every app and extension target needs the same values" ;; esac
+if [ -z "$version" ] || [ -z "$build" ]; then
+  die 2 "refusing: a target has no MARKETING_VERSION or CURRENT_PROJECT_VERSION in $IOS_CONFIGURATION"
+fi
+if [ -n "$want_version" ] && [ "$want_version" != "$version" ]; then die 2 "refusing: asked for version $want_version, the project has $version"; fi
+if [ -n "$want_build" ] && [ "$want_build" != "$build" ]; then die 2 "refusing: asked for build $want_build, the project has $build"; fi
+say "version: $version ($build)"
+set +e
+"$asc" status "${asc_flags[@]}" --build "$build" --version "$version" > "$work/asc-status.log" 2>&1
+rc=$?
+set -e
+case $rc in
+  1) say "App Store Connect: $version ($build) is not uploaded yet" ;;
+  0) die 2 "refusing: App Store Connect already has $version ($build). Bump the build number" ;;
+  *) tail -5 "$work/asc-status.log"; die 1 "could not ask App Store Connect about $version ($build)" ;;
+esac
+
+# ---- archive and export
+archive="$work/App.xcarchive"
+auth=()
+sign=()
+if [ "$IOS_SIGNING" = cloud ]; then
+  auth=(-allowProvisioningUpdates -authenticationKeyPath "$key_file"
+    -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+  sign=(DEVELOPMENT_TEAM="$IOS_TEAM_ID" CODE_SIGN_STYLE=Automatic)
+fi
+if [ -n "$IOS_EXPORT_OPTIONS" ]; then
+  cp "$IOS_EXPORT_OPTIONS" "$work/ExportOptions.plist"
+else
+  cat > "$work/ExportOptions.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>export</string>
+  <key>teamID</key><string>$IOS_TEAM_ID</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>uploadSymbols</key><true/>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+EOF
+fi
+archive_cmd=(xcodebuild "$container_flag" "$container" -scheme "$IOS_SCHEME" -configuration "$IOS_CONFIGURATION"
+  -destination generic/platform=iOS -archivePath "$archive" -derivedDataPath "$work/DerivedData"
+  ${auth[@]+"${auth[@]}"} ${sign[@]+"${sign[@]}"} archive)
+export_cmd=(xcodebuild -exportArchive -archivePath "$archive" -exportPath "$work/export"
+  -exportOptionsPlist "$work/ExportOptions.plist" ${auth[@]+"${auth[@]}"})
+if [ "$dry_run" = 1 ]; then
+  say "dry run: every check passed. It would run, in $src:"
+  say "  ${archive_cmd[*]}"
+  say "  ${export_cmd[*]}"
+  say "  xcrun altool --validate-app, then --upload-app, on the exported IPA"
+  if [ -n "$what_to_test" ]; then say "  $(resume_cmd --group "$IOS_GROUP") --what-to-test-file <file>"; fi
+  exit 0
+fi
+say "archiving: $IOS_SCHEME, $IOS_CONFIGURATION, $IOS_SIGNING signing (log: $work/archive.log)"
+if ! run_logged "$work/archive.log" "${archive_cmd[@]}"; then
+  grep -E 'error:|errSec' "$work/archive.log" | sort -u | head -20 || true
+  die 1 "archive failed; full log: $work/archive.log"
+fi
+say "exporting (log: $work/export.log)"
+if ! run_logged "$work/export.log" "${export_cmd[@]}"; then
+  grep -E 'error|rsync' "$work/export.log" | head -20 || true
+  die 1 "export failed; full log: $work/export.log"
+fi
+set -- "$work"/export/*.ipa
+ipa=$1
+[ -f "$ipa" ] || die 1 "the export made no .ipa; full log: $work/export.log"
+
+# ---- check that the IPA is an App Store build of this version before it leaves the Mac
+mkdir "$work/ipa"
+unzip -q "$ipa" -d "$work/ipa"
+set -- "$work"/ipa/Payload/*.app
+app=$1
+[ -d "$app" ] || die 1 "the IPA has no Payload/*.app"
+plist_get() {   # plist_get <file> <key[:subkey]>: the value, true/false, (set) for a list or dict, or (none)
+  python3 -I -c '
+import plistlib, sys
+v = plistlib.load(open(sys.argv[1], "rb"))
+for k in sys.argv[2].split(":"):
+    v = v.get(k) if isinstance(v, dict) else None
+print("(none)" if v is None else str(v).lower() if isinstance(v, bool) else v if isinstance(v, (str, int)) else "(set)")
+' "$1" "$2"
+}
+codesign --verify --deep --strict "$app" || die 1 "codesign --verify failed on the exported app"
+authority=$(codesign -dvv "$app" 2>&1 | grep -m1 '^Authority=' || true)
+security cms -D -i "$app/embedded.mobileprovision" > "$work/profile.plist" 2>/dev/null \
+  || die 1 "cannot decode the app's embedded.mobileprovision"
+ipa_id=$(plist_get "$app/Info.plist" CFBundleIdentifier)
+ipa_version=$(plist_get "$app/Info.plist" CFBundleShortVersionString)
+ipa_build=$(plist_get "$app/Info.plist" CFBundleVersion)
+encryption=$(plist_get "$app/Info.plist" ITSAppUsesNonExemptEncryption)
+beta=$(plist_get "$work/profile.plist" Entitlements:beta-reports-active)
+task_allow=$(plist_get "$work/profile.plist" Entitlements:get-task-allow)
+devices=$(plist_get "$work/profile.plist" ProvisionedDevices)
+say "signed by: ${authority#Authority=}"
+say "profile: $(plist_get "$work/profile.plist" Name)"
+say "ipa: $ipa_id $ipa_version ($ipa_build), beta-reports-active $beta, get-task-allow $task_allow"
+case $authority in *"Apple Distribution"*|*"iPhone Distribution"*) ;; *) die 1 "refusing: the app is not signed for distribution" ;; esac
+if [ "$ipa_id" != "$IOS_BUNDLE_ID" ] || [ "$ipa_version" != "$version" ] || [ "$ipa_build" != "$build" ] \
+  || [ "$beta" != true ] || [ "$task_allow" != false ] || [ "$devices" != "(none)" ]; then
+  die 1 "refusing: the IPA is not an App Store build of $IOS_BUNDLE_ID $version ($build)"
+fi
+for ext in "$app"/PlugIns/*.appex "$app"/Extensions/*.appex; do
+  [ -f "$ext/Info.plist" ] || continue
+  ext_build=$(plist_get "$ext/Info.plist" CFBundleVersion)
+  [ "$ext_build" = "$build" ] || die 1 "refusing: $(basename "$ext") has build $ext_build, the app has $build"
+done
+if [ "$encryption" = "(none)" ]; then
+  say "warning: Info.plist has no ITSAppUsesNonExemptEncryption, so TestFlight will hold this build until someone answers the export compliance question in App Store Connect"
+fi
+
+# ---- validate and upload. altool looks for AuthKey_<ID>.p8 in ./private_keys, among
+# other places, so a link there lets the key live anywhere. The key itself is never copied.
+mkdir -m 700 "$work/private_keys"
+ln -s "$key_file" "$work/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+run_altool() {   # run_altool <log name> <altool action>: run in $work, then stop what it left behind
+  (cd "$work" && exec xcrun altool "$2" -f "$ipa" --type ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID") > "$work/$1" 2>&1 &
+  child=$!
+  rc=0
+  wait "$child" || rc=$?
+  child=''
+  stop_leftovers
+  if [ "$rc" -ne 0 ]; then
+    grep -v -i -E 'token|password|bearer' "$work/$1" | tail -15 || true
+    die 1 "altool $2 failed; full log: $work/$1"
+  fi
+}
+say "validating"
+run_altool validate.log --validate-app
+say "uploading"
+uploaded_at=$(date -u +%FT%TZ)
+run_altool upload.log --upload-app
+grep -v -i -E 'token|password|bearer' "$work/upload.log" | grep -i -E 'upload|succeeded|delivery' | tail -3 || true
+cd "$work"
+rm -rf "$work/src" "$work/DerivedData"
+say "uploaded $IOS_BUNDLE_ID $version ($build) from $sha at $uploaded_at"
+say "kept: the archive, the IPA and the logs in $work"
+
+if [ -z "$what_to_test" ]; then
+  say "next: $(resume_cmd) --group <internal group> --what-to-test-file <file>"
+  exit 0
+fi
+printf '%s\n' "$what_to_test" > "$work/what-to-test.txt"
+say "finishing: wait for processing, add to $IOS_GROUP, set What to Test"
+set +e
+"$asc" finish "${asc_flags[@]}" --build "$build" --version "$version" --group "$IOS_GROUP" \
+  --what-to-test-file "$work/what-to-test.txt"
+rc=$?
+set -e
+if [ "$rc" -eq 5 ]; then
+  say "uploaded, and Apple is still processing it. Run: $(resume_cmd --group "$IOS_GROUP" --what-to-test-file "$work/what-to-test.txt")"
+fi
+exit "$rc"

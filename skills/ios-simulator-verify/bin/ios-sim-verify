@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# ios-sim-verify: build an iOS app, run it on a private temporary simulator, take
+# screenshots, and delete the simulator on exit. See `ios-sim-verify --help`.
+# Keep it bash 3.2 compatible: macOS runs /bin/bash 3.2 when PATH has no newer bash.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: ios-sim-verify [--config FILE] (--project PATH | --workspace PATH)
+                      --scheme NAME --bundle-id ID [options]
+
+Build the app, run it on a new temporary simulator, take screenshots, then shut
+the simulator down and delete it. It never boots, erases or deletes any other
+simulator. Run it from the app's checkout.
+
+  --config FILE          KEY=VALUE settings, the file ios-ship reads (default:
+                         $IOS_SHIP_CONFIG, if set). It uses IOS_PROJECT,
+                         IOS_WORKSPACE, IOS_SCHEME, IOS_BUNDLE_ID, IOS_MAX_LOAD,
+                         IOS_SIM_DEVICE and IOS_SIM_RUNTIME
+  --project PATH         the .xcodeproj, relative to the repo root
+  --workspace PATH       or the .xcworkspace (use it with CocoaPods)
+  --scheme NAME          the scheme to build
+  --bundle-id ID         the app's bundle ID
+  --device TYPE          IOS_SIM_DEVICE: device type name or identifier, such as
+                         'iPhone 16 Pro' (default: the newest iPhone the runtime has)
+  --runtime ID           IOS_SIM_RUNTIME: runtime identifier, name or version,
+                         such as 18.5 (default: the newest available iOS runtime)
+  --configuration NAME   build configuration (default Debug)
+  --launch-args ARGS     arguments for the app, split as a shell would split them
+  --appearance MODE      light (default), dark or both: both takes two screenshots
+  --content-size SIZE    Dynamic Type size, set before launch, such as
+                         extra-small or accessibility-extra-large
+  --wait SECS            time between launch and the first screenshot (default 5)
+  --screenshot-dir DIR   where the PNGs go (default: a new temp folder)
+  --derived-data DIR     build folder (default: a cache folder for this checkout)
+  --test                 run the scheme's tests on the simulator first
+  --keep-sim             leave the simulator booted and print its UDID
+  --max-load N           busy above this 1-minute load (default: the CPU count)
+  --wait-busy SECS       when the Mac is busy, wait up to SECS (default 0)
+
+exit: 0 the app ran and the screenshots are saved, 1 build, test or launch failed
+      or the app quit, 2 usage error, 3 busy (nothing started)
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() { code=$1; shift; printf 'ios-sim-verify: %s\n' "$*" >&2; exit "$code"; }
+# shellcheck disable=SC2088  # a literal ~/ at the start of a value
+expand_home() { case $1 in "~/"*) printf '%s' "$HOME/${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+
+KEYS="IOS_PROJECT IOS_WORKSPACE IOS_SCHEME IOS_BUNDLE_ID IOS_MAX_LOAD IOS_SIM_DEVICE IOS_SIM_RUNTIME"
+config=${IOS_SHIP_CONFIG:-}
+configuration=Debug launch_str='' appearance=light content_size='' settle=5 shots='' derived=''
+run_tests=0 keep=0 wait_busy=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --test) run_tests=1; shift; continue ;;
+    --keep-sim) keep=1; shift; continue ;;
+  esac
+  [ $# -ge 2 ] || die 2 "$1 needs a value (see ios-sim-verify --help)"
+  # shellcheck disable=SC2034  # F_* are read back through ${!fkey} below
+  case $1 in
+    --config) config=$2 ;;
+    --project) F_IOS_PROJECT=$2 ;;
+    --workspace) F_IOS_WORKSPACE=$2 ;;
+    --scheme) F_IOS_SCHEME=$2 ;;
+    --bundle-id) F_IOS_BUNDLE_ID=$2 ;;
+    --device) F_IOS_SIM_DEVICE=$2 ;;
+    --runtime) F_IOS_SIM_RUNTIME=$2 ;;
+    --max-load) F_IOS_MAX_LOAD=$2 ;;
+    --configuration) configuration=$2 ;;
+    --launch-args) launch_str=$2 ;;
+    --appearance) appearance=$2 ;;
+    --content-size) content_size=$2 ;;
+    --wait) settle=$2 ;;
+    --screenshot-dir) shots=$2 ;;
+    --derived-data) derived=$2 ;;
+    --wait-busy) wait_busy=$2 ;;
+    *) die 2 "unknown option $1 (see ios-sim-verify --help)" ;;
+  esac
+  shift 2
+done
+
+# Settings: the environment, then the config file (read, never sourced), then flags.
+if [ -n "$config" ]; then
+  config=$(expand_home "$config")
+  [ -f "$config" ] || die 2 "config file $config not found"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "${line%$'\r'}" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/[[:space:]]+$//')
+    case $line in '#'*|'') continue ;; *=*) ;; *) continue ;; esac
+    key=$(printf '%s' "${line%%=*}" | sed -E 's/[[:space:]]+$//')
+    val=$(printf '%s' "${line#*=}" | sed -E 's/^[[:space:]]+//')
+    case $val in   # a quoted value runs to its closing quote; otherwise ` #` starts a comment
+      \"*) val=${val#\"}; val=${val%%\"*} ;;
+      \'*) val=${val#\'}; val=${val%%\'*} ;;
+      *) val=$(printf '%s' "$val" | sed -E 's/[[:space:]]+#.*$//') ;;
+    esac
+    case " $KEYS " in *" $key "*) printf -v "$key" '%s' "$val" ;; esac
+  done < "$config"
+fi
+for key in $KEYS; do
+  fkey="F_$key"
+  if [ -n "${!fkey:-}" ]; then printf -v "$key" '%s' "${!fkey}"; fi
+done
+IOS_PROJECT=${IOS_PROJECT:-} IOS_WORKSPACE=${IOS_WORKSPACE:-} IOS_SCHEME=${IOS_SCHEME:-}
+IOS_BUNDLE_ID=${IOS_BUNDLE_ID:-} IOS_SIM_DEVICE=${IOS_SIM_DEVICE:-} IOS_SIM_RUNTIME=${IOS_SIM_RUNTIME:-}
+
+[ -n "$IOS_SCHEME" ] || die 2 "set --scheme (or IOS_SCHEME)"
+[ -n "$IOS_BUNDLE_ID" ] || die 2 "set --bundle-id (or IOS_BUNDLE_ID)"
+if [ -n "$IOS_PROJECT" ] && [ -n "$IOS_WORKSPACE" ]; then die 2 "set --project or --workspace, not both"; fi
+[ -n "$IOS_PROJECT$IOS_WORKSPACE" ] || die 2 "set --project or --workspace (or IOS_PROJECT / IOS_WORKSPACE)"
+case $appearance in light|dark|both) ;; *) die 2 "--appearance must be light, dark or both" ;; esac
+case $settle in ''|*[!0-9]*) die 2 "--wait takes whole seconds" ;; esac
+case $wait_busy in ''|*[!0-9]*) die 2 "--wait-busy takes whole seconds" ;; esac
+launch_args=()
+if [ -n "$launch_str" ]; then
+  python3 -I -c 'import shlex, sys; shlex.split(sys.argv[1])' "$launch_str" 2>/dev/null \
+    || die 2 "--launch-args has an unmatched quote"
+  while IFS= read -r -d '' arg; do launch_args+=("$arg"); done < <(
+    python3 -I -c 'import shlex, sys; sys.stdout.write("".join(a + "\0" for a in shlex.split(sys.argv[1])))' "$launch_str")
+fi
+for tool in xcodebuild xcrun python3; do
+  command -v "$tool" >/dev/null 2>&1 || die 2 "$tool not found: ios-sim-verify runs on macOS with Xcode"
+done
+
+# Paths in the settings are relative to the repo root, as in ios-ship.
+if root=$(git rev-parse --show-toplevel 2>/dev/null); then cd "$root"; fi
+if [ -n "$IOS_WORKSPACE" ]; then container_flag=-workspace container=$IOS_WORKSPACE
+else container_flag=-project container=$IOS_PROJECT; fi
+[ -e "$container" ] || die 2 "$container not found in $PWD"
+if [ -z "$derived" ]; then
+  derived="${XDG_CACHE_HOME:-$HOME/Library/Caches}/ios-sim-verify/$(basename "$PWD")-$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)"
+fi
+derived=$(expand_home "$derived")
+
+# ---- the Mac: one xcodebuild at a time, and not on a loaded machine.
+# ios-ship takes the same lock, so the two never build at once.
+lock=${IOS_XCODEBUILD_LOCK:-${TMPDIR:-/tmp}/ios-xcodebuild.lock}
+max_load=${IOS_MAX_LOAD:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}
+busy_reason() {
+  load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')
+  if [ -n "$load" ] && ! awk -v l="$load" -v m="$max_load" 'BEGIN { exit !(l <= m) }'; then
+    say "load $load is over $max_load"; return
+  fi
+  if pgrep -x xcodebuild >/dev/null 2>&1; then say "another xcodebuild is running"; return; fi
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then say "PID $holder holds $lock"; fi
+}
+take_lock() {   # the lock is a symlink whose target is the owner's PID: ln -s is atomic
+  ln -s "$$" "$lock" 2>/dev/null && return 0
+  # The owner may be gone. Take over only under a second lock, and read the owner again
+  # there, so two runs that both saw a dead owner cannot both take over.
+  find "$lock.takeover" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null || true
+  mkdir "$lock.takeover" 2>/dev/null || return 1
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -f "$lock"; fi
+  if ln -s "$$" "$lock" 2>/dev/null; then got=0; else got=1; fi
+  rmdir "$lock.takeover" 2>/dev/null || true
+  return "$got"
+}
+waited=0
+while :; do
+  reason=$(busy_reason)
+  if [ -z "$reason" ] && take_lock; then break; fi
+  [ -n "$reason" ] || reason="another run took $lock"
+  if [ "$waited" -ge "$wait_busy" ]; then die 3 "busy: $reason. Nothing started; run again in a few minutes"; fi
+  step=$(( wait_busy - waited < 30 ? wait_busy - waited : 30 ))
+  say "busy: $reason; waiting"
+  sleep "$step"; waited=$((waited + step))
+done
+
+# ---- the private simulator, removed on every exit
+udid='' child=''
+# shellcheck disable=SC2329  # run by the EXIT trap
+cleanup() {
+  if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi
+  if [ -n "$udid" ]; then
+    if [ "$keep" = 1 ]; then
+      # A new name, so a later run does not take it for one a killed run left behind.
+      xcrun simctl rename "$udid" "ios-sim-verify-kept-$$" >/dev/null 2>&1 || true
+      say "kept simulator $udid (ios-sim-verify-kept-$$). Delete it when done: xcrun simctl shutdown $udid; xcrun simctl delete $udid"
+    else
+      xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+      if xcrun simctl delete "$udid" >/dev/null 2>&1; then say "deleted simulator $udid"
+      else say "warning: could not delete simulator $udid; run: xcrun simctl delete $udid"; fi
+    fi
+  fi
+  if [ "$(readlink "$lock" 2>/dev/null)" = "$$" ]; then rm -f "$lock"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_logged() {   # run_logged <log> <command...>: in the background, so a signal stops it at once
+  log=$1; shift
+  "$@" > "$log" 2>&1 &
+  child=$!
+  rc=0
+  wait "$child" || rc=$?
+  child=''
+  return "$rc"
+}
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/ios-sim-verify.XXXXXX")
+shots=$(expand_home "${shots:-$work/screenshots}")
+mkdir -p "$shots"
+say "scratch: $work"
+
+xcrun simctl list -j devices > "$work/devices.json" || die 1 "xcrun simctl list failed"
+xcrun simctl list -j runtimes > "$work/runtimes.json" || die 1 "xcrun simctl list failed"
+xcrun simctl list -j devicetypes > "$work/devicetypes.json" || die 1 "xcrun simctl list failed"
+
+# A run that was killed can leave its simulator behind. Its name carries its PID:
+# delete those whose run is gone. Other simulators, kept ones included, are never touched.
+stale=$(python3 -I -c '
+import json, re, sys
+for runtime, devices in json.load(open(sys.argv[1])).get("devices", {}).items():
+    for d in devices:
+        m = re.fullmatch(r"ios-sim-verify-([0-9]+)", d.get("name", ""))
+        if m:
+            print(m.group(1), d["udid"])
+' "$work/devices.json")
+if [ -n "$stale" ]; then
+  printf '%s\n' "$stale" | while read -r pid old; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      xcrun simctl shutdown "$old" >/dev/null 2>&1 || true
+      if xcrun simctl delete "$old" >/dev/null 2>&1; then say "deleted simulator $old, left behind by an earlier run"; fi
+    fi
+  done
+fi
+
+picked=$(python3 -I -c '
+import json, sys
+want_rt, want_dev = sys.argv[3], sys.argv[4]
+def ver(r):
+    return tuple(int(x) for x in str(r.get("version", "0")).split(".") if x.isdigit())
+runtimes = [r for r in json.load(open(sys.argv[1])).get("runtimes", [])
+            if r.get("isAvailable", True) and (r.get("platform") == "iOS" or r.get("name", "").startswith("iOS"))]
+if not runtimes:
+    sys.exit("no available iOS simulator runtime: install one in Xcode > Settings > Components")
+if want_rt:
+    rt = next((r for r in runtimes if want_rt in (r.get("identifier"), r.get("name"), r.get("version"))), None)
+    if not rt:
+        sys.exit("no available iOS runtime %r; available: %s" % (want_rt, ", ".join(r.get("version", "?") for r in runtimes)))
+else:
+    rt = max(runtimes, key=ver)
+types = rt.get("supportedDeviceTypes") or json.load(open(sys.argv[2])).get("devicetypes", [])
+if want_dev:
+    dt = next((t for t in types if want_dev in (t.get("identifier"), t.get("name"))), None)
+    if not dt:
+        sys.exit("%s has no device type %r; it has: %s" % (rt.get("name"), want_dev, ", ".join(t.get("name", "?") for t in types)))
+else:
+    phones = [t for t in types if t.get("productFamily") == "iPhone" or t.get("name", "").startswith("iPhone")]
+    if not phones:
+        sys.exit("%s supports no iPhone; pass --device" % rt.get("name"))
+    dt = phones[-1]
+print("\t".join([rt["identifier"], dt["identifier"], rt.get("name", ""), dt.get("name", "")]))
+' "$work/runtimes.json" "$work/devicetypes.json" "$IOS_SIM_RUNTIME" "$IOS_SIM_DEVICE" 2>&1) || die 2 "$picked"
+runtime_id=$(printf '%s' "$picked" | cut -f1)
+device_id=$(printf '%s' "$picked" | cut -f2)
+say "simulator: $(printf '%s' "$picked" | cut -f4) on $(printf '%s' "$picked" | cut -f3)"
+
+udid=$(xcrun simctl create "ios-sim-verify-$$" "$device_id" "$runtime_id") || die 1 "xcrun simctl create failed"
+say "created simulator $udid"
+xcrun simctl bootstatus "$udid" -b > "$work/boot.log" 2>&1 || { tail -5 "$work/boot.log"; die 1 "the simulator did not boot"; }
+first=$appearance
+[ "$first" = both ] && first=light
+xcrun simctl ui "$udid" appearance "$first"
+if [ -n "$content_size" ]; then
+  xcrun simctl ui "$udid" content_size "$content_size" || die 2 "xcrun simctl rejected --content-size $content_size"
+fi
+
+# ---- build, and test if asked, against this simulator only
+dest="id=$udid"
+common=("$container_flag" "$container" -scheme "$IOS_SCHEME" -configuration "$configuration"
+  -destination "$dest" -derivedDataPath "$derived")
+action=build
+[ "$run_tests" = 1 ] && action=build-for-testing
+say "building: $IOS_SCHEME, $configuration (log: $work/build.log)"
+if ! run_logged "$work/build.log" xcodebuild "${common[@]}" "$action"; then
+  grep -E 'error:' "$work/build.log" | sort -u | head -20 || true
+  die 1 "build failed; full log: $work/build.log"
+fi
+if [ "$run_tests" = 1 ]; then
+  say "testing (log: $work/test.log)"
+  # One simulator: no parallel clones of it.
+  if ! run_logged "$work/test.log" xcodebuild "${common[@]}" -parallel-testing-enabled NO \
+    -resultBundlePath "$work/tests.xcresult" test-without-building; then
+    grep -E "error:|failed|\*\* TEST" "$work/test.log" | head -30 || true
+    die 1 "tests failed; full log: $work/test.log, results: $work/tests.xcresult"
+  fi
+  grep -E "Executed [0-9]+ test|\*\* TEST" "$work/test.log" | tail -2 || true
+fi
+
+app=$(python3 -I -c '
+import glob, os, plistlib, sys
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "Build", "Products", sys.argv[2] + "-iphonesimulator", "*.app"))):
+    try:
+        info = plistlib.load(open(os.path.join(path, "Info.plist"), "rb"))
+    except (OSError, ValueError):
+        continue
+    if info.get("CFBundleIdentifier") == sys.argv[3]:
+        print(path)
+        break
+' "$derived" "$configuration" "$IOS_BUNDLE_ID")
+[ -n "$app" ] || die 1 "the build made no app with bundle ID $IOS_BUNDLE_ID in $derived/Build/Products/$configuration-iphonesimulator"
+
+# ---- install, launch, look
+xcrun simctl install "$udid" "$app" || die 1 "xcrun simctl install failed"
+say "launching $IOS_BUNDLE_ID ${launch_args[*]+${launch_args[*]}}"
+xcrun simctl launch "$udid" "$IOS_BUNDLE_ID" ${launch_args[@]+"${launch_args[@]}"} || die 1 "xcrun simctl launch failed"
+running() {   # the app's launchd job must have a PID: a crashed app can keep its row with "-"
+  xcrun simctl spawn "$udid" launchctl list 2>/dev/null \
+    | awk -v job="UIKitApplication:${IOS_BUNDLE_ID}[" 'index($3, job) == 1 && $1 ~ /^[0-9]+$/ { up = 1 } END { exit !up }'
+}
+sleep "$settle"
+quit_msg="the app is not running after launch: it crashed or quit. Crash reports are in ~/Library/Logs/DiagnosticReports"
+running || die 1 "$quit_msg"
+suffix=''
+[ -n "$content_size" ] && suffix="-$content_size"
+shoot() {
+  xcrun simctl io "$udid" screenshot "$shots/$1$suffix.png" >/dev/null 2>&1 || die 1 "the screenshot failed"
+  say "screenshot: $shots/$1$suffix.png"
+}
+shoot "$first"
+if [ "$appearance" = both ]; then
+  xcrun simctl ui "$udid" appearance dark
+  sleep 2
+  running || die 1 "$quit_msg"
+  shoot dark
+fi
+say "ok: $IOS_BUNDLE_ID ran on simulator $udid"
