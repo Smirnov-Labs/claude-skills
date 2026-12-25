@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # each check condition is single-quoted and run later by eval
 # Sandbox test for ios-sim-verify: a fake `xcrun simctl` that logs each UDID it is
 # handed, a fake xcodebuild and sysctl on PATH. The fake device list holds a shared
 # simulator, a live run's simulator and a dead run's simulator: only the last may go.
@@ -47,13 +48,70 @@ cat > "$T/runtimes.json" <<'EOF'
   {"identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-11-0", "name": "watchOS 11.0", "version": "11.0", "platform": "watchOS", "isAvailable": true}]}
 EOF
 echo '{"devicetypes": []}' > "$T/devicetypes.json"
+# device_lists <dir> oldest|newest runtime|devicetypes: an iOS 27.3 runtime whose
+# device types come in that order, from the runtime's supportedDeviceTypes or from
+# `simctl list devicetypes`. Older Xcodes list them oldest first, Xcode 27 newest first.
+device_lists() {
+  mkdir -p "$1"; cp "$T/devices.json" "$1/"
+  python3 -I -c '
+import json, sys
+out, order, where = sys.argv[1:4]
+names = ["iPhone 11", "iPhone 11 Pro Max", "iPhone SE (3rd generation)", "iPhone 16 Pro", "iPhone 16e",
+         "iPhone 17 Pro", "iPhone 17 Pro Max", "iPhone Air", "iPhone 17", "iPad Pro 13-inch (M5)"]
+if order == "newest":
+    names.reverse()
+types = [{"name": n, "identifier": "com.apple.CoreSimulator.SimDeviceType." + n.replace(" ", "-"),
+          "productFamily": n.split()[0]} for n in names]
+rt = {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-3", "name": "iOS 27.3", "version": "27.3",
+      "platform": "iOS", "isAvailable": True}
+if where == "runtime":
+    rt["supportedDeviceTypes"] = types
+json.dump({"runtimes": [rt]}, open(out + "/runtimes.json", "w"))
+json.dump({"devicetypes": types if where == "devicetypes" else []}, open(out + "/devicetypes.json", "w"))
+' "$1" "$2" "$3"
+}
+
+# What xcodebuild test prints. XCTest prints "Executed N tests" for each class, each
+# bundle and the whole run; Swift Testing prints one "Test run with N tests" per run.
+xctest_out="Test Suite 'All tests' started at 2026-12-01 10:00:00.000.
+Test Suite 'DemoTests.xctest' started at 2026-12-01 10:00:00.001.
+Test Suite 'DemoTests' started at 2026-12-01 10:00:00.002.
+Test Case '-[DemoTests.DemoTests testA]' started.
+Test Case '-[DemoTests.DemoTests testA]' passed (0.001 seconds).
+Test Case '-[DemoTests.DemoTests testB]' started.
+Test Case '-[DemoTests.DemoTests testB]' passed (0.001 seconds).
+Test Suite 'DemoTests' passed at 2026-12-01 10:00:00.004.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.002 (0.002) seconds
+Test Suite 'ParserTests' started at 2026-12-01 10:00:00.005.
+Test Case '-[DemoTests.ParserTests testC]' started.
+Test Case '-[DemoTests.ParserTests testC]' passed (0.001 seconds).
+Test Suite 'ParserTests' passed at 2026-12-01 10:00:00.006.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'DemoTests.xctest' passed at 2026-12-01 10:00:00.007.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.003 (0.005) seconds
+Test Suite 'All tests' passed at 2026-12-01 10:00:00.008.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.003 (0.006) seconds"
+xctest_empty="Test Suite 'All tests' started at 2026-12-01 10:00:00.000.
+Test Suite 'All tests' passed at 2026-12-01 10:00:00.001.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds"
+swift_out='◇ Test run started.
+↳ Testing Library Version: 1700
+◇ Suite "Journal entries" started.
+◇ Test "Saving an entry keeps its date" started.
+✔ Test "Saving an entry keeps its date" passed after 0.004 seconds.
+✔ Suite "Journal entries" passed after 0.010 seconds.
+✔ Test run with 168 tests in 21 suites passed after 1.912 seconds.'
+printf '%s\n** TEST SUCCEEDED **\n' "$xctest_out" > "$T/xctest.log"
+printf '%s\n%s\n** TEST SUCCEEDED **\n' "$xctest_empty" "$swift_out" > "$T/swift.log"
+printf '%s\n%s\nTest run with 1 test passed after 0.002 seconds.\n** TEST SUCCEEDED **\n' "$xctest_out" "$swift_out" > "$T/mixed.log"
+printf '** TEST SUCCEEDED **\n' > "$T/nocount.log"
 
 cat > "$T/bin/xcrun" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" = simctl ] || { echo "xcrun: unexpected $*" >&2; exit 64; }
 shift
 case $1 in
-  list) cat "$FAKE_T/$3.json" ;;
+  list) cat "${FAKE_LISTS:-$FAKE_T}/$3.json" ;;
   create) echo "create $2 $3 $4" >> "$FAKE_LOG"; echo NEW-SIM-1 ;;
   launch) shift; line="launch $1 $2"; shift 2; for a in "$@"; do line="$line [$a]"; done; echo "$line" >> "$FAKE_LOG"; echo "com.example.demo: 4242" ;;
   spawn) echo "spawn $2" >> "$FAKE_LOG"
@@ -79,7 +137,7 @@ case $action in
     done ;;
   test-without-building)
     [ "${FAKE_FAIL:-}" = test ] && { echo "DemoTests.swift:9: error: XCTAssertEqual failed"; echo "** TEST FAILED **"; exit 65; }
-    echo "Executed 3 tests, with 0 failures"; echo "** TEST SUCCEEDED **" ;;
+    cat "$FAKE_T/${FAKE_TESTS:-xctest}.log" ;;
 esac
 EOF
 cat > "$T/bin/sysctl" <<'EOF'
@@ -108,6 +166,13 @@ run --device "iPhone 99"
 check "an unknown device exits 2, names the choices and creates nothing" '[ $rc -eq 2 ] && [[ $out == *"iPhone 16 Pro"* ]] && [ "$(logged "create ")" -eq 0 ]'
 run --runtime 19.0
 check "a runtime that is not available exits 2" '[ $rc -eq 2 ] && [[ $out == *"no available iOS runtime"* ]]'
+for where in runtime devicetypes; do
+  for order in oldest newest; do
+    device_lists "$T/lists-$where-$order" "$order" "$where"
+    FAKE_LISTS="$T/lists-$where-$order" run
+    check "device types from $where, $order first: the default is the newest iPhone, the Pro" '[ $rc -eq 0 ] && [ "$(logged "create .* com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-27-3")" -eq 1 ]'
+  done
+done
 run --appearance both
 check "--appearance both takes a light and a dark screenshot" '[ $rc -eq 0 ] && [ -f "$T/shots/light.png" ] && [ -f "$T/shots/dark.png" ] && [ "$(line_of "io NEW-SIM-1 screenshot $T/shots/light.png")" -lt "$(line_of "ui NEW-SIM-1 appearance dark")" ]'
 run --appearance dark
@@ -122,6 +187,13 @@ run --keep-sim
 check "--keep-sim leaves the simulator, renames it out of the sweep and prints how to delete it" '[ $rc -eq 0 ] && [ "$(logged "delete NEW-SIM-1")" -eq 0 ] && [ "$(logged "rename NEW-SIM-1 ios-sim-verify-kept-[0-9]")" -eq 1 ] && [[ $out == *"xcrun simctl delete NEW-SIM-1"* ]]'
 run --test
 check "--test builds for testing and runs the tests on this simulator, no clones" '[ $rc -eq 0 ] && [ "$(logged "build-for-testing")" -eq 1 ] && [ "$(logged "destination id=NEW-SIM-1 .*-parallel-testing-enabled NO .*test-without-building")" -eq 1 ]'
+check "--test counts XCTest once, not once per class, bundle and run" '[[ $out == *"tests: 3 ran (3 XCTest, 0 Swift Testing)"* ]]'
+FAKE_TESTS=swift run --test
+check "--test counts Swift Testing tests when XCTest ran none" '[ $rc -eq 0 ] && [[ $out == *"tests: 168 ran (0 XCTest, 168 Swift Testing)"* ]]'
+FAKE_TESTS=mixed run --test
+check "--test adds XCTest and every Swift Testing run" '[ $rc -eq 0 ] && [[ $out == *"tests: 172 ran (3 XCTest, 169 Swift Testing)"* ]]'
+FAKE_TESTS=nocount run --test
+check "--test says so when the log has no test count" '[ $rc -eq 0 ] && [[ $out == *"no test count"* ]] && [[ $out != *"tests: 0 ran"* ]]'
 
 # ---- failures still delete the simulator
 FAKE_FAIL='build' run

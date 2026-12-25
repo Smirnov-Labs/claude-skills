@@ -22,7 +22,8 @@ simulator. Run it from the app's checkout.
   --scheme NAME          the scheme to build
   --bundle-id ID         the app's bundle ID
   --device TYPE          IOS_SIM_DEVICE: device type name or identifier, such as
-                         'iPhone 16 Pro' (default: the newest iPhone the runtime has)
+                         'iPhone 16 Pro' (default: the runtime's iPhone with the
+                         highest model number, the Pro model if there is one)
   --runtime ID           IOS_SIM_RUNTIME: runtime identifier, name or version,
                          such as 18.5 (default: the newest available iOS runtime)
   --configuration NAME   build configuration (default Debug)
@@ -231,7 +232,7 @@ if [ -n "$stale" ]; then
 fi
 
 picked=$(python3 -I -c '
-import json, sys
+import json, re, sys
 want_rt, want_dev = sys.argv[3], sys.argv[4]
 def ver(r):
     return tuple(int(x) for x in str(r.get("version", "0")).split(".") if x.isdigit())
@@ -254,7 +255,15 @@ else:
     phones = [t for t in types if t.get("productFamily") == "iPhone" or t.get("name", "").startswith("iPhone")]
     if not phones:
         sys.exit("%s supports no iPhone; pass --device" % rt.get("name"))
-    dt = phones[-1]
+    # simctl lists device types oldest first or, from Xcode 27, newest first: rank by the
+    # model number, not the position. In a generation the Pro comes first, then the base
+    # model, then the others (Pro Max, Plus, 16e). Names with no number (Air, SE) come last.
+    def newness(t):
+        m = re.match(r"iPhone (\d+)(.*)$", t.get("name", ""))
+        if not m:
+            return (0, 0, t.get("name", ""))
+        return (int(m.group(1)), {" Pro": 2, "": 1}.get(m.group(2), 0), t.get("name", ""))
+    dt = max(phones, key=newness)
 print("\t".join([rt["identifier"], dt["identifier"], rt.get("name", ""), dt.get("name", "")]))
 ' "$work/runtimes.json" "$work/devicetypes.json" "$IOS_SIM_RUNTIME" "$IOS_SIM_DEVICE" 2>&1) || die 2 "$picked"
 runtime_id=$(printf '%s' "$picked" | cut -f1)
@@ -290,7 +299,23 @@ if [ "$run_tests" = 1 ]; then
     grep -E "error:|failed|\*\* TEST" "$work/test.log" | head -30 || true
     die 1 "tests failed; full log: $work/test.log, results: $work/tests.xcresult"
   fi
-  grep -E "Executed [0-9]+ test|\*\* TEST" "$work/test.log" | tail -2 || true
+  python3 -I -c '
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+# XCTest prints "Executed N tests" for each class, each bundle and the whole run: count
+# only the whole run ("All tests" or "Selected tests"), once for each test process.
+xc = [int(n) for n in re.findall(
+    r"Test Suite \x27(?:All|Selected) tests\x27 (?:passed|failed) at .*\n\s*Executed (\d+) tests?", log)]
+if not xc:
+    xc = [int(n) for n in re.findall(r"Executed (\d+) tests?", log)][-1:]
+# Swift Testing prints "Test run with N tests in M suites passed after S seconds." once
+# for each run. XCTest does not count those tests, so the two add up.
+st = [int(n) for n in re.findall(r"Test run with (\d+) tests?\b.* (?:passed|failed) after", log)]
+if xc or st:
+    print("tests: %d ran (%d XCTest, %d Swift Testing)" % (sum(xc) + sum(st), sum(xc), sum(st)))
+else:
+    print("tests passed; the log has no test count")
+' "$work/test.log" || true
 fi
 
 app=$(python3 -I -c '
