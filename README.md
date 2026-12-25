@@ -20,6 +20,26 @@ That clones the repo and symlinks each skill into `~/.claude/skills/`, plus the 
 
 skillsync never overwrites a skill directory or command you made by hand, never links a command that would shadow one already on your PATH, and only removes links that point into its own clones. To keep a skill off one machine, put its name in `~/.config/skillsync/exclude`.
 
+### Codex and Antigravity
+
+Claude Code gets every skill. Codex and Antigravity get only the skills that you list. Each skill's description adds tokens to the start of every session. Put one skill name per line in an allow file. A `#` starts a comment.
+
+```bash
+# ~/.config/skillsync/codex.allow: linked into ~/.codex/skills
+git-recon
+
+# ~/.config/skillsync/agents.allow: linked into ~/.agents/skills and ~/.gemini/config/skills
+de-slopping
+finding-latest-versions
+```
+
+- Codex also reads `~/.agents/skills`, so a skill in `agents.allow` reaches Codex too. Use `codex.allow` only for skills that Antigravity does not need. If a name is in both files, Codex finds the skill in two folders.
+- Antigravity (`agy`) reads `~/.gemini/config/skills` and `~/.agents/skills`.
+- If a name matches no skill, skillsync warns, even with `-q`.
+- If you remove a name from the file, the next run removes its link.
+- In these folders, skillsync changes only its own links. It does not touch real skill folders or links that other tools installed there.
+- If an allow file does not exist, skillsync does not touch its folders. To remove all the links in a folder, empty the file. Do not delete it.
+
 ### Or as Claude Code plugins
 
 Some of the skills are also published as plugins (their names get a `plugin:` prefix):

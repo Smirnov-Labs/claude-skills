@@ -7,6 +7,11 @@
 # skillsync names no repositories: a box gets exactly the sources cloned onto
 # it, so a private repo only shows up where its clone succeeded.
 #
+# Other agents get only the skills named in an allow file, one per line:
+# ~/.config/skillsync/codex.allow links them into ~/.codex/skills, and
+# agents.allow into ~/.agents/skills and ~/.gemini/config/skills. Without
+# the file, skillsync leaves those folders alone.
+#
 # A source that is itself a symlink (an author checkout) is linked but never
 # pulled. Names listed in ~/.config/skillsync/exclude are not linked.
 set -euo pipefail
@@ -15,9 +20,14 @@ shopt -s nullglob
 SRC_ROOT="${SKILLSYNC_HOME:-$HOME/.local/share/skillsync}"
 SKILLS_DIR="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 BIN_DIR="${SKILLSYNC_BIN_DIR:-$HOME/.local/bin}"
-EXCLUDE="${XDG_CONFIG_HOME:-$HOME/.config}/skillsync/exclude"
+CONFIG_DIR="${SKILLSYNC_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/skillsync}"
+EXCLUDE="$CONFIG_DIR/exclude"
+CODEX_DIR="${CODEX_SKILLS_DIR:-$HOME/.codex/skills}"
+AGENTS_DIR="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
+GEMINI_DIR="${GEMINI_SKILLS_DIR:-$HOME/.gemini/config/skills}"
 QUIET=
 seen=$'\n'    # link paths placed by this run; any other link into SRC_ROOT is stale
+claimed=$'\n' # real paths of the skill folders this run fills, so none is done twice
 
 usage() {
   cat <<'EOF'
@@ -27,6 +37,12 @@ usage: skillsync [-q] [command]
   add URL [NAME]   clone a new source, then relink
   list             show sources
   -q               print errors only (for cron)
+
+Every skill goes to ~/.claude/skills. Other agents get only the skills
+named in an allow file (one name per line, # starts a comment):
+  ~/.config/skillsync/codex.allow   -> ~/.codex/skills
+  ~/.config/skillsync/agents.allow  -> ~/.agents/skills, ~/.gemini/config/skills
+With no allow file, skillsync leaves those folders alone.
 EOF
 }
 
@@ -47,7 +63,9 @@ pull() {
   done
 }
 
-# place NAME TARGET DIR: point DIR/NAME at TARGET unless something else owns it
+# place NAME TARGET DIR: point DIR/NAME at TARGET unless something else owns it.
+# Only ~/.claude/skills takes over a link that points outside the sources, as
+# it always has; every other folder leaves such a link alone.
 place() {
   local link="$3/$1"
   case $seen in *$'\n'"$link"$'\n'*)
@@ -61,7 +79,7 @@ place() {
     case $(readlink "$link") in
       "$2") return 0 ;;
       "$SRC_ROOT"/*) ;;
-      *) if [ "$3" = "$BIN_DIR" ]; then
+      *) if [ "$3" != "$SKILLS_DIR" ]; then
            notice "$link points at $(readlink "$link"), not replacing it"; return 1
          fi
          say "relinking $1 (was $(readlink "$link"))" ;;
@@ -84,13 +102,69 @@ link_exes() {
   done
 }
 
-# prune DIR: drop links into SRC_ROOT that this run did not place
+# prune DIR [WHERE]: drop links into SRC_ROOT that this run did not place, and
+# count the ones it keeps
 prune() {
   local link
+  kept=0
   for link in "$1"/*; do
     [ -L "$link" ] || continue
     case $(readlink "$link") in "$SRC_ROOT"/*) ;; *) continue ;; esac
-    case $seen in *$'\n'"$link"$'\n'*) ;; *) rm -f "$link"; say "removed stale ${link##*/}" ;; esac
+    case $seen in
+      *$'\n'"$link"$'\n'*) kept=$((kept + 1)) ;;
+      *) rm -f "$link"; say "removed stale ${link##*/}${2:+ from $2}" ;;
+    esac
+  done
+}
+
+# find_skill NAME: print the skill folder for NAME, first source first (the
+# same one that ~/.claude/skills gets)
+find_skill() {
+  local src
+  case $1 in .*|*/*) return 1 ;; esac
+  for src in "$SRC_ROOT"/*/; do
+    if [ -f "$src/skills/$1/SKILL.md" ]; then echo "${src%/}/skills/$1"; return 0; fi
+  done
+  return 1
+}
+
+# allowed FILE: print the skill folder for each name in FILE. Blank lines and
+# # comments are skipped. A name with no skill is a config error, so it is
+# reported even with -q.
+allowed() {
+  local line name skill names=$'\n'
+  while IFS= read -r line || [ -n "$line" ]; do
+    name=${line%%#*}
+    name=${name#"${name%%[![:space:]]*}"}
+    name=${name%"${name##*[![:space:]]}"}
+    [ -n "$name" ] || continue
+    case $names in *$'\n'"$name"$'\n'*) continue ;; esac
+    names="$names$name"$'\n'
+    if excluded "$name"; then continue; fi
+    if skill=$(find_skill "$name"); then echo "$skill"; else warn "$1: no skill named $name"; fi
+  done < "$1"
+}
+
+# sync_allowed FILE DIR...: link the skills that FILE names into each DIR, and
+# prune the skillsync links there that FILE no longer names. Without FILE,
+# the DIRs are left alone.
+sync_allowed() {
+  local file=$1 skills skill dir real
+  shift
+  [ -f "$file" ] || return 0
+  skills=$(allowed "$file")
+  for dir in "$@"; do
+    mkdir -p "$dir" || continue
+    real=$(CDPATH='' cd -- "$dir" && pwd -P) || continue
+    case $claimed in *$'\n'"$real"$'\n'*)
+      notice "$dir is the same folder as another one skillsync fills, skipping it"; continue ;;
+    esac
+    claimed="$claimed$real"$'\n'
+    while IFS= read -r skill; do
+      if [ -n "$skill" ]; then place "${skill##*/}" "$skill" "$dir" || true; fi
+    done <<< "$skills"
+    prune "$dir" "$dir"
+    say "$kept skills in $dir"
   done
 }
 
@@ -111,8 +185,14 @@ relink() {
   done
   prune "$SKILLS_DIR"
   prune "$BIN_DIR"
-  if [ "$n_src" -eq 0 ]; then warn "no sources in $SRC_ROOT (see: skillsync add)"; return; fi
-  say "$n_skill skills, $n_bin commands from $n_src sources"
+  if [ "$n_src" -eq 0 ]; then
+    warn "no sources in $SRC_ROOT (see: skillsync add)"
+  else
+    say "$n_skill skills, $n_bin commands from $n_src sources"
+  fi
+  claimed="$claimed$(CDPATH='' cd -- "$SKILLS_DIR" && pwd -P)"$'\n'
+  sync_allowed "$CONFIG_DIR/codex.allow" "$CODEX_DIR"
+  sync_allowed "$CONFIG_DIR/agents.allow" "$AGENTS_DIR" "$GEMINI_DIR"
 }
 
 add() {
