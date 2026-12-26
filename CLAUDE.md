@@ -112,6 +112,7 @@ After that, `skillsync` pulls and relinks, and `skillsync add <git-url>` adds an
 | `adding-an-add-to-claude-button` | Build the "Add to Claude" link for a remote MCP server, and the README, HTML or React button around it (`add-to-claude-link`) |
 | `de-slopping` | Cut hedges and filler from written deliverables; bundles a Simplified Technical English linter (`ste_lint.py`) and an optional `slop_guard` Stop hook |
 | `minto-pyramid` | Frame substantive investigations before tools; restructure drafts with the conclusion first (Minto Pyramid) |
+| `writing-owner-updates` | Status updates for the owner or another non-technical reader: overall state first, then the one decision, under 150 words, no ticket numbers or agent-tooling words |
 | `humanizer` | Remove signs of AI-generated writing (forked: `UPSTREAM` lists the local changes) |
 | `nonstop` | Autonomous work mode driven by a Stop hook, one flag per session (forked: `UPSTREAM` lists the local changes and the hook line) |
 
